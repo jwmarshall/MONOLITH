@@ -50,12 +50,12 @@ defmodule Monolith.MixProject do
   defp deps do
     [
       {:sourceror, "~> 1.8", only: [:dev, :test]},
-      {:ash, "~> 3.37"},
+      {:ash, "~> 3.42 and >= 3.42.1"},
       # Pure-Elixir SAT solver required by Ash policies; no additional native build.
       {:simple_sat, "~> 0.1"},
       {:ash_sqlite, "~> 0.3.1"},
-      {:ash_phoenix, "~> 2.3"},
-      {:ash_authentication, "~> 4.15.1"},
+      {:ash_phoenix, "~> 2.3 and >= 2.3.27"},
+      {:ash_authentication, "~> 4.15.4"},
       # AshAuthentication 4.x still caps Assent below its CVE-2026-117656 fix.
       # Its Assent calls retain their APIs in 0.3; owner auth uses only passwords.
       {:assent, "~> 0.3.2", override: true},
@@ -63,7 +63,7 @@ defmodule Monolith.MixProject do
       {:req, "~> 0.7"},
       {:oban, "~> 2.24.2"},
       # Private Gemini adapter avoids credential-bearing Finch instrumentation.
-      {:mint, "~> 1.11.0"},
+      {:mint, "~> 1.12.1"},
       # SQLCipher binding and non-pooled cross-BEAM filesystem exclusion handles.
       {:exqlite, "~> 0.43.0"},
       # Strict, fully evaluated JPEG decoding; preserve provider bytes for storage.
@@ -75,13 +75,13 @@ defmodule Monolith.MixProject do
       {:igniter, "~> 0.8", only: [:dev, :test], runtime: false},
       {:usage_rules, "~> 1.3", only: :dev, runtime: false},
       {:tidewave, "~> 0.9", only: :dev},
-      {:phoenix, "~> 1.8.9"},
+      {:phoenix, "~> 1.8.18"},
       {:phoenix_ecto, "~> 4.5"},
       {:ecto_sql, "~> 3.13"},
-      {:ecto_sqlite3, "~> 0.26.0"},
+      {:ecto_sqlite3, "~> 0.27.0"},
       {:phoenix_html, "~> 4.1"},
       {:phoenix_live_reload, "~> 1.2", only: :dev},
-      {:phoenix_live_view, "~> 1.2.0"},
+      {:phoenix_live_view, "~> 1.2.17"},
       {:lazy_html, ">= 0.1.0", only: :test},
       {:phoenix_live_dashboard, "~> 0.8.3"},
       {:esbuild, "~> 0.10", runtime: Mix.env() == :dev},

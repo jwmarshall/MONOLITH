@@ -40,10 +40,11 @@ defmodule Monolith.Security.DatabaseTest do
 
     try do
       assert Database.cipher_available?(handle),
-             "Rebuild Exqlite against SQLCipher 4.20.0 with bin/monolith setup"
+             "Rebuild Exqlite against SQLCipher #{Database.supported_version()} with bin/monolith setup"
 
-      assert Database.supported_version?("4.20.0 community")
-      refute Database.supported_version?("4.20.1")
+      assert Database.supported_version?("4.22.0 community")
+      refute Database.supported_version?("4.20.0 community")
+      refute Database.supported_version?("4.22.1")
       refute Database.supported_version?(nil)
     after
       Sqlite3.close(handle)

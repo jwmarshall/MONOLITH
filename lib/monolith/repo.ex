@@ -25,7 +25,8 @@ defmodule Monolith.Repo do
     end
 
     unless Database.available?() do
-      raise "SQLCipher 4.20.0 is required; rebuild Exqlite with bin/monolith setup"
+      version = Database.supported_version()
+      raise "SQLCipher #{version} is required; rebuild Exqlite with bin/monolith setup"
     end
 
     {:ok,

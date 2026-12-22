@@ -272,7 +272,7 @@ chmod 600 .env .env.keys
 ```
 
 Complete owner setup or the stopped-application migration before activating; see
-[GMAIL.md](GMAIL.md) for SQLCipher **4.20.0**, helper build and encrypted-schema setup.
+[GMAIL.md](GMAIL.md) for SQLCipher **4.22.0**, helper build and encrypted-schema setup.
 Start the server through the SQLCipher wrapper:
 
 ```sh

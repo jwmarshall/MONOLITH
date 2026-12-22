@@ -78,7 +78,7 @@ live handle on that heap cannot be collected/release its SQLite lock before a
 raw deletion already in progress finishes. Killing before the raw call prevents
 the call; killing during it cannot make a later publisher race its completion.
 
-Reviewed sources (installed Exqlite **0.43.0**, preserved OTP **29.0.1** target):
+Reviewed sources (Exqlite **0.43.0**, OTP **29.2**):
 
 - [Exqlite README](../deps/exqlite/README.md): direct API, dirty NIF execution,
   isolated statement ownership; no concurrent sharing of a mutable statement.
@@ -88,12 +88,12 @@ Reviewed sources (installed Exqlite **0.43.0**, preserved OTP **29.0.1** target)
   `exqlite_open` returns an Erlang resource and releases the native reference;
   `connection_type_destructor` calls `sqlite3_close_v2`; `exqlite_close` rolls
   back an open transaction. This private handle is never given to DBConnection.
-- [OTP 29.0.1 NIF reference](https://github.com/erlang/otp/blob/OTP-29.0.1/erts/doc/references/erl_nif.md):
+- [OTP 29.2 NIF reference](https://github.com/erlang/otp/blob/OTP-29.2/erts/doc/references/erl_nif.md):
   resource-object lifetime and dirty-NIF process termination/heap retention.
-- [OTP 29.0.1 file API](https://github.com/erlang/otp/blob/OTP-29.0.1/lib/kernel/src/file.erl):
+- [OTP 29.2 file API](https://github.com/erlang/otp/blob/OTP-29.2/lib/kernel/src/file.erl):
   `delete/2` with `raw` calls `prim_file:delete` in the calling process.
-- [OTP 29.0.1 prim_file](https://github.com/erlang/otp/blob/OTP-29.0.1/erts/preloaded/src/prim_file.erl)
-  and [native implementation](https://github.com/erlang/otp/blob/OTP-29.0.1/erts/emulator/nifs/common/prim_file_nif.c):
+- [OTP 29.2 prim_file](https://github.com/erlang/otp/blob/OTP-29.2/erts/preloaded/src/prim_file.erl)
+  and [native implementation](https://github.com/erlang/otp/blob/OTP-29.2/erts/emulator/nifs/common/prim_file_nif.c):
   `del_file_nif` is registered `ERL_NIF_DIRTY_JOB_IO_BOUND` and performs unlink.
 
 Review these contracts on dependency/runtime changes. Preserve the private

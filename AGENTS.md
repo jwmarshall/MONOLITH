@@ -72,7 +72,7 @@ Stack: Phoenix LiveView, Ash/AshSqlite over Ecto/SQLite, and Tailwind.
 - AshAuthentication protects a single local owner; connected Gmail identities are separate.
   Initial browser owner setup requires single-use terminal pairing; it is not public signup.
   Keep early credential POST boundaries, HTTP/LiveView session guards and revocation intact.
-- Production/dev storage uses SQLCipher 4.20.0 and a dedicated password-unlocked macOS
+- Production/dev storage uses SQLCipher 4.22.0 and a dedicated password-unlocked macOS
   file keychain, not the login keychain. Use `bin/monolith setup` / `server` for development
   and `bin/monolith mix TASK` for other Mix tasks.
   Startup is locked; explicit global Lock stops protected Repo/queues/provider work.

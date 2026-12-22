@@ -4,7 +4,7 @@ defmodule Monolith.Security.Database do
   alias Exqlite.Sqlite3
   alias Monolith.Security.{CipherKey, Keychain}
 
-  @supported_version "4.20.0"
+  @supported_version "4.22.0"
   @runtime_lock ".runtime-lock.sqlite3"
 
   def supported_version, do: @supported_version

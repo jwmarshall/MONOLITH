@@ -2,7 +2,7 @@ defmodule Monolith.Integrations.Gemini.Transport do
   @moduledoc """
   Private, single-request Req adapter for Gemini, without sensitive instrumentation.
 
-  Transport review (Req 0.7.5, Finch 0.24.0, Mint 1.11.0): Req's supported adapter,
+  Transport review (Req 0.7.5, Finch 0.24.0, Mint 1.12.1): Req's supported adapter,
   plug, Finch/pool/connect/request options and Finch's complete option schemas offer
   no telemetry suppression/redaction control (Req.Steps.attach/1, Req.Finch,
   Finch's pool schema/request_opt/build_opt and Finch.Telemetry were inspected).
@@ -17,9 +17,7 @@ defmodule Monolith.Integrations.Gemini.Transport do
   connection's log flag; we explicitly set log: false and force HTTP/1. We use
   passive, process-owned, unpooled connections, no proxy, redirects or retries.
   Re-audit these properties when upgrading Req/Mint; no dependency source is patched.
-  Mint is promoted from Req/Finch's existing transitive dependency to an explicit
-  direct dependency (~> 1.11.0), because this adapter owns its API. The locked
-  Mint version remains 1.11.0; no new package is introduced.
+  Mint is a direct dependency because this adapter uses its API.
 
   Gemini builds a low-level Req.Request without default steps/plugins/options, so
   global Req defaults cannot reintroduce Finch, logging, retries or redirects.

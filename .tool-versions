@@ -1,4 +1,4 @@
-erlang 29.0.1
-elixir 1.20.0
-nodejs lts
+erlang 29.2
+elixir 1.20.5-otp-29
+nodejs 26.15.0
 dotenvx 1.71.3

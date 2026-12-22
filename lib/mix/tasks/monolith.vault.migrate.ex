@@ -30,8 +30,10 @@ defmodule Mix.Tasks.Monolith.Vault.Migrate do
     {:ok, _} = Application.ensure_all_started(:exqlite)
     {:ok, _} = Application.ensure_all_started(:crypto)
 
-    unless Database.available?(),
-      do: Mix.raise("SQLCipher 4.20.0 is required; rebuild Exqlite with bin/monolith setup")
+    unless Database.available?() do
+      version = Database.supported_version()
+      Mix.raise("SQLCipher #{version} is required; rebuild Exqlite with bin/monolith setup")
+    end
 
     unless Process.whereis(Monolith.Repo) == nil,
       do: Mix.raise("Migration requires a separate terminal with MONOLITH stopped")

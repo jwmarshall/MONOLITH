@@ -22,16 +22,18 @@ defmodule Mix.Tasks.Monolith.Developer.Setup do
   def run([]) do
     unless :os.type() == {:unix, :darwin}, do: Mix.raise("Developer setup requires macOS")
 
+    version = Database.supported_version()
+
     unless Database.available?() do
       Mix.raise("""
-      Exqlite is not bound to SQLCipher 4.20.0. Ordinary SQLite is not supported.
-      Install SQLCipher 4.20.0 and pkg-config, then rerun:
+      Exqlite is not bound to SQLCipher #{version}. Ordinary SQLite is not supported.
+      Install SQLCipher #{version} and pkg-config, then rerun:
         bin/monolith setup
       This check uses only an in-memory database; no application storage was initialized.
       """)
     end
 
-    Mix.shell().info("Verified Exqlite binding to SQLCipher 4.20.0")
+    Mix.shell().info("Verified Exqlite binding to SQLCipher #{version}")
     Build.run(["--if-missing"])
 
     Mix.shell().info(

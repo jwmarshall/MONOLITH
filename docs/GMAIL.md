@@ -36,7 +36,7 @@ bin/monolith setup
 bin/monolith server
 ```
 
-The launcher handles SQLCipher **4.20.0** internally. `bin/monolith setup` prepares the native binding,
+The launcher handles SQLCipher **4.22.0** internally. `bin/monolith setup` prepares the native binding,
 helper, and assets without initializing application storage. Open <http://localhost:4321>
 and pair the browser with the private one-time code printed in the server terminal.
 Choose and confirm an owner password, then acknowledge permanent password loss.

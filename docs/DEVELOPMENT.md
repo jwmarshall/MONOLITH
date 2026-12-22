@@ -9,7 +9,8 @@ The shared presentation follows [MONOLITH_DESIGN_SYSTEM.md](MONOLITH_DESIGN_SYST
 ## Local setup
 
 Use the runtime versions in `.tool-versions`. Managed local storage requires macOS,
-Apple's Command Line Tools, `pkg-config`, and SQLCipher **4.20.0** (not ordinary SQLite).
+Apple's Command Line Tools, `pkg-config`, and SQLCipher **4.22.0** (not ordinary SQLite).
+After upgrading SQLCipher, run `bin/monolith setup` to rebuild and verify the Exqlite binding.
 The native helper is `priv/native/monolith-vault`; rebuild it after native-helper changes.
 
 For a **new installation with no existing local data**, run:
@@ -298,13 +299,13 @@ and read-only portable fallback limits.
 | Dependency | Role | Scope |
 | --- | --- | --- |
 | `ash`, `ash_sqlite`, `ash_phoenix` | Resources/domains/actions/policies, SQLite persistence, Phoenix forms | Runtime |
-| `ash_sql` | Shared Ash SQL query planning | Runtime; locked to 0.8.7; releases before 0.8.6 are retired for an Ecto query-cache defect |
+| `ash_sql` | Shared Ash SQL query planning | Runtime; 0.9.1 or later fixes cross-tenant aggregate reads (CVE-2026-128360) |
 | `simple_sat` | Pure-Elixir SAT solver required by the first production Ash policies | Runtime |
 | `ash_authentication`, `ash_authentication_phoenix` | Single local owner unlock | AshAuthentication password strategy; terminal-paired initial browser setup |
 | `req` | HTTP request/response contracts; built-in `Req.Test` stubs/expectations | Runtime; test utilities used in tests |
 | `mint` | Private unpooled Gemini and Google transport, avoiding credential-bearing Finch telemetry | Runtime; pinned direct dependency |
 | `oban` | Application background admission/execution and recovery with bundled SQLite Lite engine | Runtime; 2.24.2, per-queue concurrency 1, cron/Lifeline/pruning |
-| `exqlite` | SQLCipher binding for encrypted storage and private cross-BEAM filesystem exclusion handles | Runtime; explicit direct dependency linked to SQLCipher 4.20.0 |
+| `exqlite` | SQLCipher binding for encrypted storage and private cross-BEAM filesystem exclusion handles | Runtime; explicit direct dependency linked to SQLCipher 4.22.0 |
 | `vix` | Strict JPEG pixel decoding through libvips; original provider bytes retained | Runtime; native dependency |
 | `credo`, `ash_credo` | General and Ash-aware static analysis | Dev/test, not started at runtime |
 | `sobelow` | Phoenix security scanning | Dev/test, not started at runtime |
@@ -931,7 +932,7 @@ transaction support and a single SQLite connection. Keep transactions short and 
 not hold them across network calls. There is no separate read replica/repo yet.
 
 The declared minimum SQLite syntax version is 3.38.0, AshSqlite's baseline; managed
-storage separately requires SQLCipher **4.20.0** linked through Exqlite. Raise the
+storage separately requires SQLCipher **4.22.0** linked through Exqlite. Raise the
 declared syntax minimum intentionally before using newer features and verify CI compatibility.
 
 When adding a domain resource:
@@ -1012,10 +1013,10 @@ runs. It can execute Elixir and SQL with the process's access to local data.
 ## CI and tooling scope
 
 `.github/workflows/ci.yml` runs on pushes and pull requests with read-only repository
-permissions. It reads Elixir/OTP from `.tool-versions`, caches dependencies/builds,
+permissions. It reads Elixir, OTP and Node from `.tool-versions`, caches dependencies/builds,
 installs asset binaries, and runs `mix check` plus `mix audit` in the test environment.
-It also installs Node LTS for the native hook tests; no npm install or external application
-service is required. Local runs do not prove hosted runner/runtime availability;
+The native Node hook tests require no npm install or external application service.
+Local runs do not prove hosted runner/runtime availability;
 verify the relevant GitHub run before claiming hosted CI passed.
 
 Current tooling is defined by `mix.exs` and the CI workflow, not a wishlist of deferred

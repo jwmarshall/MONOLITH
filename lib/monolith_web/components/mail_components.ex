@@ -747,8 +747,7 @@ defmodule MonolithWeb.MailComponents do
         <time datetime={DateTime.to_iso8601(@check.checked_at)}>{Calendar.strftime(
           @check.checked_at,
           "%Y-%m-%d %H:%M:%S UTC"
-        )}</time>
-        · Mail sync status is unchanged.
+        )}</time> · Mail sync status is unchanged.
       </p>
     </div>
     """
