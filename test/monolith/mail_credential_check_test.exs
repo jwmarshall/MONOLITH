@@ -6,6 +6,7 @@ defmodule Monolith.MailCredentialCheckTest do
   alias Monolith.Google.Access
   alias Monolith.Mail
   alias Monolith.Mail.CacheEntry
+  alias Monolith.TestGoogleGrant
 
   @owner %{role: :local_owner}
   @private "synthetic-private-credential-diagnostic"
@@ -115,7 +116,7 @@ defmodule Monolith.MailCredentialCheckTest do
     ]
 
     for {response, expected} <- cases do
-      FakeIO.result(a.id, response)
+      FakeIO.result(a.credential_slot, response)
       assert {:ok, %{status: ^expected} = result} = check(a)
       assert Map.keys(result) == [:status]
       refute inspect(result) =~ @private
@@ -123,7 +124,7 @@ defmodule Monolith.MailCredentialCheckTest do
       refute_received {:mail_changed, _}
     end
 
-    assert FakeIO.calls() == List.duplicate({:get, a.id}, length(cases))
+    assert FakeIO.calls() == List.duplicate({:get, a.credential_slot}, length(cases))
   end
 
   test "unknown, malformed and exceptional vault responses are sanitized", %{a: a} = ctx do
@@ -146,7 +147,7 @@ defmodule Monolith.MailCredentialCheckTest do
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         for response <- responses do
-          FakeIO.result(a.id, response)
+          FakeIO.result(a.credential_slot, response)
           assert {:ok, %{status: :unavailable} = result} = check(a)
           assert Map.keys(result) == [:status]
           refute inspect(result) =~ @private
@@ -154,13 +155,13 @@ defmodule Monolith.MailCredentialCheckTest do
       end)
 
     refute log =~ @private
-    assert FakeIO.calls() == List.duplicate({:get, a.id}, length(responses))
+    assert FakeIO.calls() == List.duplicate({:get, a.credential_slot}, length(responses))
     assert snapshot(ctx) == before
   end
 
   test "only the local owner can check credentials, including against an explicitly scoped account",
        %{a: a} = ctx do
-    FakeIO.result(a.id, {:ok, @private})
+    FakeIO.result(a.credential_slot, {:ok, @private})
     before = snapshot(ctx)
 
     for actor <- [nil, %{}, %{role: :mail_service, account_id: a.id}, %{role: :visitor}] do
@@ -174,20 +175,26 @@ defmodule Monolith.MailCredentialCheckTest do
 
   test "the explicit account selects its own vault entry even when provider cache keys match",
        %{a: a, b: b} = ctx do
-    FakeIO.result(a.id, {:error, :locked})
-    FakeIO.result(b.id, {:ok, @private})
+    FakeIO.result(a.credential_slot, {:error, :locked})
+    FakeIO.result(b.credential_slot, {:ok, @private})
     before = snapshot(ctx)
 
     assert {:ok, %{status: :locked}} = check(a)
     assert {:ok, %{status: :accessible}} = check(b)
     assert {:ok, %{status: :locked}} = check(a)
-    assert FakeIO.calls() == [{:get, a.id}, {:get, b.id}, {:get, a.id}]
+
+    assert FakeIO.calls() == [
+             {:get, a.credential_slot},
+             {:get, b.credential_slot},
+             {:get, a.credential_slot}
+           ]
+
     assert snapshot(ctx) == before
   end
 
   test "missing accounts, stale generations and disconnected accounts never read the vault",
        %{a: a, b: b} do
-    FakeIO.result(a.id, {:ok, @private})
+    FakeIO.result(a.credential_slot, {:ok, @private})
     set_status(b, %{status: :disconnected})
     missing_id = Ash.UUID.generate()
     stale_generation = Ash.UUID.generate()
@@ -204,35 +211,34 @@ defmodule Monolith.MailCredentialCheckTest do
 
   test "a local credential read does not wait behind the account's provider coordination lock",
        %{a: a} do
-    FakeIO.result(a.id, {:ok, @private})
+    FakeIO.result(a.credential_slot, {:ok, @private})
 
     Access.serial(a.id, fn ->
       task = async_check(a)
       assert {:ok, {:ok, %{status: :accessible}}} = Task.yield(task, 2_000)
     end)
 
-    assert FakeIO.calls() == [{:get, a.id}]
+    assert FakeIO.calls() == [{:get, a.credential_slot}]
   end
 
-  test "a reconnect while the vault read is pending fences the old observation", %{a: a} do
-    FakeIO.result(a.id, {:wait, self(), {:ok, @private}})
+  test "a reconnect while the vault read is pending fences the old observation",
+       %{workspace: workspace, a: a} do
+    FakeIO.result(a.credential_slot, {:wait, self(), {:ok, @private}})
     task = async_check(a)
     assert_receive {:credential_read_waiting, worker}, 2_000
 
-    reconnected =
-      Mail.save_connection!(
-        %{id: a.id, subject: a.subject, email: a.email, generation: Ash.UUID.generate()},
-        actor: @owner
-      )
+    {:ok, _} = Monolith.TestMail.start()
+    Application.put_env(:monolith, :gmail_vault, Monolith.TestMailVault)
+    {:ok, reconnected} = TestGoogleGrant.consent(workspace.id, a, "synthetic-new-token")
 
     send(worker, :release)
     assert {:ok, %{status: :changed}} = Task.await(task)
     assert Mail.get_account!(a.id, actor: @owner).generation == reconnected.generation
-    assert FakeIO.calls() == [{:get, a.id}]
+    assert FakeIO.calls() == [{:get, a.credential_slot}]
   end
 
   test "a disconnect while the vault read is pending fences even a safe error", %{a: a} do
-    FakeIO.result(a.id, {:wait, self(), {:error, :locked}})
+    FakeIO.result(a.credential_slot, {:wait, self(), {:error, :locked}})
     task = async_check(a)
     assert_receive {:credential_read_waiting, worker}, 2_000
     set_status(a, %{status: :disconnected})
@@ -240,7 +246,7 @@ defmodule Monolith.MailCredentialCheckTest do
 
     assert {:ok, %{status: :changed}} = Task.await(task)
     assert Mail.get_account!(a.id, actor: @owner).status == :disconnected
-    assert FakeIO.calls() == [{:get, a.id}]
+    assert FakeIO.calls() == [{:get, a.credential_slot}]
   end
 
   defp check(account),
@@ -260,15 +266,10 @@ defmodule Monolith.MailCredentialCheckTest do
   end
 
   defp account(name) do
-    Mail.save_connection!(
-      %{
-        id: Ash.UUID.generate(),
-        subject: "credential-check-#{name}",
-        email: "credential-check-#{name}@example.test",
-        generation: Ash.UUID.generate()
-      },
-      actor: @owner
-    )
+    TestGoogleGrant.create!(%{
+      subject: "credential-check-#{name}",
+      email: "credential-check-#{name}@example.test"
+    })
   end
 
   defp set_status(account, attrs) do

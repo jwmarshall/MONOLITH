@@ -147,6 +147,26 @@ universal `.agents/skills` discovery. Invoke the corresponding reviewer before
 completion; keep persistence, security/privacy, account-isolation, provider reliability,
 tests and cross-file review with their existing specialists.
 
+For Gmail reply/organize changes, route the receipt and two single-concurrency worker
+lanes to the background-work and integration-reliability reviewers. Require duplicate
+delivery, indeterminate send and observation-only recovery coverage. Route the typed
+Google dispatch, grant publication and native credential edges to the hexagonal and
+security/privacy reviewers; involve the account-isolation reviewer for membership,
+generation, client replacement, logout and Lock races. Route receipt persistence and
+policy changes to the Ash/SQLite reviewer. Test reliability and cross-file review must
+check that the same contracts reach the reader and editor, not just the worker.
+
+The protected supervisor may **start** the RAM buffer and gate. Vault/session owners
+may retire or revoke their own scope. Neither exception permits database or provider work.
+Workers claim via Mail, not via direct receipt writes, a forged service actor or a
+configured writer. Exercise exceptions and near misses with `architecture_check_test.exs`;
+use isolated synthetic accounts, keychains, databases, workers and wire fixtures for
+dynamic dispatch and teardown. Do not contact Google or inspect the development mailbox.
+For Google client credentials, check both sides of the configured edge: the adapter
+calls only `read/0`, and the production getter and its helpers do not settle or
+publish state. Only protected sweep reconciliation repairs the marker; stopped
+migration inspects it solely to decide legacy import eligibility.
+
 The following are prepared acceptance cases, not recorded passing invocations.
 Run them later in disposable synthetic fixtures, never against private storage or
 providers. Supply explicit fixture paths and approved intent to native `task`
@@ -226,12 +246,13 @@ Project grounding to embed without frozen capability or version inventories:
 - Verify schemas, provider authorization, credential storage, jobs, owner authentication
   and stage behavior in current code. Installed packages alone do not establish
   configured or operational behavior; do not embed a frozen capabilities list.
-- Current scope is read-only Gmail, opt-in selected/shared Calendar and read-only
-  GitHub App personal/organization installations in reusable workspaces. Keep
-  inboxes/agendas per Google account and PR readouts per installation owner, not
-  merged feeds. Guides supply current grants, bounds, freshness and removal semantics.
-- Gmail owns mail state; MONOLITH owns workspace data. Mailbox/calendar/repository
-  writes and projects are deferred pending a fresh request and design discussion.
+- Gmail starts read-only. An account owner can separately authorize replies and
+  filing for that account. Calendar access to selected/shared calendars is opt-in
+  and read-only, as are GitHub App readouts for personal/organization installations.
+  Keep inboxes/agendas per Google account and PR readouts per installation owner,
+  not merged feeds. Guides supply current grants, bounds, freshness and removal semantics.
+- Gmail owns mail state; MONOLITH owns workspace data. Other mailbox operations,
+  calendar/repository writes and projects require a fresh request and design discussion.
   Any approved future project belongs to one account with explicit/manual thread
   membership independent of evictable provider caches.
 - Scope integration credentials, queries, caches, jobs, events and late UI/HTML results
@@ -372,10 +393,10 @@ framework layers. Do not require every proposed future namespace immediately.
 Generic Ash actions and focused helper modules are legitimate; do not demand
 all code live in a resource DSL. Verify owner authentication in current code;
 connected provider identities are separate from MONOLITH owner identity. Current
-scope is read-only Gmail, opt-in selected/shared Calendar and read-only GitHub App
-installations in reusable workspaces. Writes and projects require a fresh request
-and design discussion; do not infer a write/project roadmap. Stage is app-wide
-with durable authorized one-shot jobs, not account-owned mail data.
+scope is per-account Gmail reading with separately authorized reply and filing,
+opt-in read-only selected/shared Calendar, and read-only GitHub App installations
+in reusable workspaces. Other writes and projects require a fresh request and design
+discussion. Stage is app-wide with durable authorized one-shot jobs, not account-owned mail data.
 
 O: Return a source- or plan-grounded verdict on whether the change preserves
 MONOLITH's confirmed product direction and application boundaries.

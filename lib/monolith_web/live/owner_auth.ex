@@ -20,7 +20,8 @@ defmodule MonolithWeb.OwnerAuth do
 
       socket =
         socket
-        |> assign(:current_actor, %{role: :local_owner})
+        |> assign(:current_actor, %{role: :local_owner, session_digest: digest})
+        |> assign(:session_expires_at_ms, DateTime.to_unix(expires_at, :millisecond))
         |> attach_hook(:owner_session_event, :handle_event, fn _event, _params, socket ->
           recheck(socket, digest)
         end)

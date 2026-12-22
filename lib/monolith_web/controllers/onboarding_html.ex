@@ -318,7 +318,7 @@ defmodule MonolithWeb.OnboardingHTML do
                     </p>
                     <p>
                       <strong>Access:</strong>
-                      read-only Gmail plus your Google identity and email address. MONOLITH cannot send, archive, delete, or mark messages as read.
+                      read-only Gmail plus your Google identity and email address. This consent does not allow sending or changing mail. Optional Gmail actions require a separate choice for this account.
                     </p>
                     <button class="workspace-action workspace-action-primary" type="submit">Connect Google account</button>
                   </form>
@@ -764,7 +764,7 @@ defmodule MonolithWeb.OnboardingHTML do
             }>{Calendar.strftime(account.last_success_at || account.inbox_unread_at, "%Y-%m-%d %H:%M UTC")}</time>. This saved observation may be stale.
           </p>
           <p>
-            <a href={"/accounts/#{account.id}/mail"}>Open this account's read-only inbox</a>. Reading in MONOLITH never marks messages as read in Gmail.
+            <a href={"/accounts/#{account.id}/mail"}>Open this account’s inbox</a>. Reading in MONOLITH never marks messages as read in Gmail.
           </p>
         <% {:error, _} -> %>
           <p role="status">

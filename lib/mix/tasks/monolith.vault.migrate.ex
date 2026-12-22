@@ -131,9 +131,7 @@ defmodule Mix.Tasks.Monolith.Vault.Migrate do
             "Encrypted export failed; original database retained"
           )
 
-        credential_migration_result!(Keychain.copy_legacy(accounts))
-
-        maybe_import_oauth!()
+        migrate_credentials!(destination, key, accounts)
         sync!(destination)
 
         state =
@@ -385,6 +383,19 @@ defmodule Mix.Tasks.Monolith.Vault.Migrate do
     end
   end
 
+  defp migrate_credentials!(destination, key, accounts) do
+    # The native backup copy includes the OAuth singleton. Check the exported
+    # database before touching *any* native destination, not just the env import.
+    :ok =
+      safe(
+        DatabaseMigration.authorize_legacy_import(destination, key),
+        "Legacy credential import refused: the Google client marker is no longer legacy or cannot be verified"
+      )
+
+    credential_migration_result!(Keychain.copy_legacy(accounts))
+    maybe_import_oauth!()
+  end
+
   defp maybe_import_oauth! do
     if confirm?(
          "Optionally import GOOGLE_CLIENT_ID/SECRET from this terminal environment? Type IMPORT OAUTH, or Enter to skip: ",
@@ -393,28 +404,32 @@ defmodule Mix.Tasks.Monolith.Vault.Migrate do
       id = System.get_env("GOOGLE_CLIENT_ID")
       secret = System.get_env("GOOGLE_CLIENT_SECRET")
 
-      :ok =
+      {:ok, encoded} =
         safe(
-          ClientCredentials.validate(id, secret),
+          ClientCredentials.encode_legacy(id, secret),
           "OAuth environment configuration invalid; nothing imported"
         )
 
-      encoded = Jason.encode!(%{client_id: id, client_secret: secret})
-      unless byte_size(encoded) <= 16 * 1024, do: Mix.raise("OAuth configuration too large")
+      import_oauth!(encoded)
+    end
+  end
 
-      case Keychain.get(@oauth_account, @oauth_service) do
-        {:ok, ^encoded} ->
-          :ok
+  defp import_oauth!(encoded) do
+    case Keychain.get(@oauth_account, @oauth_service) do
+      {:ok, ^encoded} ->
+        :ok
 
-        {:ok, _} ->
-          Mix.raise("Existing OAuth credentials differ; refusing overwrite")
+      {:ok, _} ->
+        Mix.raise("Existing OAuth credentials differ; refusing overwrite")
 
-        {:error, :not_found} ->
-          :ok = safe(Keychain.put(@oauth_account, encoded, @oauth_service), "OAuth import failed")
+      {:error, :not_found} ->
+        :ok = safe(Keychain.put(@oauth_account, encoded, @oauth_service), "OAuth import failed")
 
-        _ ->
-          Mix.raise("OAuth keychain unavailable; import refused")
-      end
+        unless Keychain.get(@oauth_account, @oauth_service) == {:ok, encoded},
+          do: Mix.raise("OAuth import could not be verified; migration paused")
+
+      _ ->
+        Mix.raise("OAuth keychain unavailable; import refused")
     end
   end
 

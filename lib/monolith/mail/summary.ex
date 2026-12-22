@@ -8,6 +8,7 @@ defmodule Monolith.Mail.Summary do
     :id,
     :email,
     :status,
+    :mailbox_revision,
     :last_error,
     :inbox_unread_count,
     :inbox_unread_recent_count,

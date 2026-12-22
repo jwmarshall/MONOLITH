@@ -3,6 +3,8 @@ defmodule MonolithWeb.HomeLive do
   use MonolithWeb, :live_view
 
   alias Monolith.Mail.ConnectionDiagnostics
+  alias Monolith.Mail.ReaderReturn
+  alias Monolith.Security.Vault
   alias Monolith.Workspaces
   alias Monolith.Workspaces.Workspace
 
@@ -519,19 +521,129 @@ defmodule MonolithWeb.HomeLive do
     {:noreply, if(connected?(socket), do: navigate_params(socket, params, uri), else: socket)}
   end
 
+  defp navigate_params(
+         %{assigns: %{live_action: :connection}} = socket,
+         %{"provider" => "gmail", "reader_return" => ref},
+         _uri
+       ) do
+    case Vault.with_access(fn -> restore_reader(socket, ref) end) do
+      {:error, :locked} -> redirect(socket, to: "/unlock")
+      socket -> socket
+    end
+  end
+
   defp navigate_params(socket, params, uri) do
     %{path: path, query: query} = URI.parse(uri)
     path = if query, do: path <> "?" <> query, else: path
 
     socket =
       if socket.assigns.navigation_ready && HomeNavigation.current(socket) == path,
-        do: socket,
+        do: socket |> HomeMail.refocus() |> reconcile_reader_destination(),
         else: visit(socket, params)
+
+    socket = grant_return_notice(socket, params)
 
     canonical = HomeNavigation.current(socket)
     socket = assign(socket, navigation_ready: true, navigation_path: canonical)
     if path == canonical, do: socket, else: push_patch(socket, to: canonical, replace: true)
   end
+
+  defp restore_reader(socket, ref) do
+    socket =
+      with {:ok, scope} <- ReaderReturn.redeem(ref, socket.assigns.current_actor),
+           {:ok, destination} <- reader_destination(scope) do
+        socket |> visit_destination(destination) |> landed_reader(scope)
+      else
+        _ -> visit_destination(socket, %{action: :connection, provider: :gmail})
+      end
+
+    path = HomeNavigation.current(socket)
+
+    socket
+    |> assign(navigation_ready: true, navigation_path: path)
+    |> push_patch(to: path, replace: true)
+  end
+
+  defp landed_reader(
+         %{
+           assigns: %{
+             mail: %{account_id: id, workspace_id: workspace, thread_id: thread, error: nil}
+           }
+         } = socket,
+         %{account_id: id, workspace_id: workspace, thread_id: thread, notice: notice}
+       ) do
+    grant_return_notice(socket, %{"account_id" => id, "writing" => Atom.to_string(notice)})
+  end
+
+  defp landed_reader(socket, _),
+    do: visit_destination(socket, %{action: :connection, provider: :gmail})
+
+  defp reader_destination(scope) do
+    params = %{
+      "workspace_id" => scope.workspace_id,
+      "account_id" => scope.account_id,
+      "thread_id" => scope.thread_id,
+      "q" => scope.query,
+      "page_token" => scope.page_token
+    }
+
+    with {:ok, destination} <- HomeNavigation.destination(reader_action(scope), params) do
+      {:ok,
+       Map.put(
+         destination,
+         :return_scope,
+         Map.take(scope, [:membership_id, :generation, :notice])
+       )}
+    end
+  end
+
+  defp reader_action(%{origin: :home, thread_id: nil}), do: :inbox
+  defp reader_action(%{origin: :home}), do: :thread
+  defp reader_action(%{thread_id: nil}), do: :workspace_inbox
+  defp reader_action(_), do: :workspace_thread
+
+  defp grant_return_notice(socket, %{"writing" => outcome, "account_id" => id})
+       when outcome in ["enabled", "declined"] do
+    mail = socket.assigns.mail
+
+    if socket.assigns.destination.action in [:inbox, :thread, :workspace_inbox, :workspace_thread] &&
+         mail.account_id == id do
+      show_grant_status(socket, Enum.find(mail.accounts, &(&1.id == id)), outcome)
+    else
+      socket
+    end
+  end
+
+  defp grant_return_notice(socket, _), do: socket
+
+  defp show_grant_status(socket, %{status: :ready, write_enabled: true}, outcome) do
+    if Application.get_env(:monolith, :gmail_writes_enabled, false) === true,
+      do: put_flash(socket, :info, "Gmail actions are available for this account."),
+      else: show_read_only_status(socket, outcome)
+  end
+
+  defp show_grant_status(socket, %{status: :ready}, outcome),
+    do: show_read_only_status(socket, outcome)
+
+  defp show_grant_status(socket, _, _),
+    do:
+      put_flash(
+        socket,
+        :error,
+        "Gmail actions are unavailable. Check this account in Connections."
+      )
+
+  defp show_read_only_status(socket, "declined"),
+    do:
+      put_flash(
+        socket,
+        :info,
+        "Gmail actions were not enabled. You can keep reading this account."
+      )
+
+  defp show_read_only_status(socket, _),
+    do:
+      put_flash(socket, :info, "Gmail actions are not enabled. You can still read this account.")
 
   # Account removal can arrive through PubSub or a delayed completion. Leave the
   # invalid route completely, rather than keeping an account-shaped empty shell.
@@ -545,8 +657,21 @@ defmodule MonolithWeb.HomeLive do
 
       {:noreply, push_patch(socket, to: HomeNavigation.current(socket), replace: true)}
     else
-      {:noreply, socket}
+      current = reconcile_reader_destination(socket)
+      path = HomeNavigation.current(current)
+
+      {:noreply,
+       if(path == HomeNavigation.current(socket),
+         do: current,
+         else: push_patch(current, to: path, replace: true)
+       )}
     end
+  end
+
+  defp reconcile_reader_destination(socket) do
+    if socket.assigns.destination.action in [:inbox, :thread, :workspace_inbox, :workspace_thread],
+      do: accept_event_destination(socket, "mail:refocus"),
+      else: socket
   end
 
   defp visit(socket, params) do
@@ -694,7 +819,7 @@ defmodule MonolithWeb.HomeLive do
     socket = HomeMail.navigate(socket, destination)
 
     if socket.assigns.mail.account_id == destination.account_id,
-      do: HomeNavigation.put(socket, destination),
+      do: socket |> HomeNavigation.put(destination) |> reconcile_reader_destination(),
       else:
         unavailable_destination(
           socket,
@@ -1311,7 +1436,7 @@ defmodule MonolithWeb.HomeLive do
               id="home-inbox"
               class="workspace-landing"
             >
-              <MailComponents.panel mail={@mail} />
+              <MailComponents.panel mail={@mail} session_expires_at_ms={@session_expires_at_ms} />
             </div>
 
             <p
@@ -1462,7 +1587,12 @@ defmodule MonolithWeb.HomeLive do
                 @mail.adding && "workspace-add-plane"
               ]}
             >
-              <MailComponents.panel mail={@mail} workspace={@selected} readouts={@home_accounts} />
+              <MailComponents.panel
+                mail={@mail}
+                workspace={@selected}
+                readouts={@home_accounts}
+                session_expires_at_ms={@session_expires_at_ms}
+              />
               <CalendarComponents.agenda
                 :if={!@mail.account_id && !@mail.adding}
                 accounts={

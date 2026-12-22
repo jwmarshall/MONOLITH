@@ -77,26 +77,13 @@ defmodule MonolithWeb.NavigationLiveTest do
     other = Workspaces.create_workspace!("Other navigation workspace", actor: @owner)
 
     account =
-      Mail.save_connection!(
-        %{
-          id: Ash.UUID.generate(),
-          email: "navigation@example.test",
-          subject: "navigation",
-          generation: Ash.UUID.generate()
-        },
-        actor: @owner
-      )
+      Monolith.TestGoogleGrant.create!(%{email: "navigation@example.test", subject: "navigation"})
 
     unattached =
-      Mail.save_connection!(
-        %{
-          id: Ash.UUID.generate(),
-          email: "unattached@example.test",
-          subject: "unattached-navigation",
-          generation: Ash.UUID.generate()
-        },
-        actor: @owner
-      )
+      Monolith.TestGoogleGrant.create!(%{
+        email: "unattached@example.test",
+        subject: "unattached-navigation"
+      })
 
     Mail.link(workspace.id, account.id, actor: @owner)
 
@@ -442,7 +429,7 @@ defmodule MonolithWeb.NavigationLiveTest do
     view |> element("#mail-back") |> render_click()
     assert_patch(view, results)
     BackgroundWork.complete(view)
-    assert has_element?(view, "#mail-search input[value='#{query}']")
+    assert has_element?(view, ".mail-search input[value='#{query}']")
 
     assert has_element?(
              view,
@@ -468,7 +455,7 @@ defmodule MonolithWeb.NavigationLiveTest do
     base = HomeNavigation.account_path(ctx.account.id)
     {:ok, view, _} = live(ctx.conn, base)
     BackgroundWork.complete(view)
-    view |> form("#mail-search", mail_search: %{query: "everywhere"}) |> render_submit()
+    view |> form(".mail-search", mail_search: %{query: "everywhere"}) |> render_submit()
     assert_patch(view, base <> "?q=everywhere")
     BackgroundWork.complete(view)
     assert has_element?(view, "#mail-thread-deep-thread", "everywhere first")

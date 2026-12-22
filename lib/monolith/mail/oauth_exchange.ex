@@ -1,31 +1,16 @@
 defmodule Monolith.Mail.OAuthExchange do
   @moduledoc "Google consent exchange executed exclusively by the admitted OAuth worker."
   alias Monolith.Google.Access
-  alias Monolith.Integrations.Google
-  alias Monolith.Mail
-  alias Monolith.Mail.{ConnectionDiagnostics, OAuth}
+  alias Monolith.Mail.ConnectionDiagnostics
   @owner %{role: :local_owner}
 
   def execute(attempt, params, session) do
     with :ok <- step(:consent, fn -> consent(params) end),
          :ok <- step(:account_binding, fn -> current_onboarding(attempt) end),
          {:ok, code} <- step(:code, fn -> required(params, "code", 4096) end),
-         {:ok, tokens} <- exchange_tokens(attempt, code, session),
-         :ok <- step(:consent, fn -> capability_scopes(attempt.capability, tokens) end),
-         {:ok, identity} <-
-           step(:identity, fn -> Access.provider().identity(tokens.access_token) end),
-         :ok <-
-           step(:account_binding, fn ->
-             same_account(attempt, identity.subject)
-           end),
-         {:ok, refresh} <- step(:refresh_token, fn -> refresh_token(tokens, identity.subject) end),
-         {:ok, _} <- step(:session, fn -> Monolith.Owner.verify_session(session) end),
-         :ok <- step(:account_binding, fn -> current_onboarding(attempt) end),
-         {:ok, _} <-
-           step(:connection, fn ->
-             commit(attempt, identity, refresh)
-           end) do
-      {:ok, public(attempt)}
+         {:ok, account} <- exchange(attempt, code, session),
+         :ok <- step(:connection, fn -> continue_onboarding(attempt) end) do
+      {:ok, Map.put(public(attempt), :published_generation, account.generation)}
     else
       {:error, failure} -> {:error, failure, public(attempt)}
     end
@@ -35,53 +20,38 @@ defmodule Monolith.Mail.OAuthExchange do
     _, _ -> attempt_failure(attempt)
   end
 
-  # Hold only the account serializer across the irreversible exchange. Release
-  # it before identity lookup/publication: commit runs in the secret holder and
-  # Access.accept acquires subject then account locks in that other process.
-  defp exchange_tokens(%{expected_account_id: id} = attempt, code, session)
-       when is_binary(id) and id != "" do
-    Access.serial(id, fn -> locked_exchange(attempt, code, session) end)
-  end
+  defp exchange(attempt, code, session) do
+    result =
+      Access.exchange(attempt, code, fn ->
+        with :ok <- current_onboarding(attempt),
+             {:ok, _} <- Monolith.Owner.verify_session(session),
+             do: :ok
+      end)
 
-  defp exchange_tokens(attempt, code, _session), do: exchange_code(attempt, code)
+    case result do
+      {:ok, _} = success ->
+        success
 
-  defp locked_exchange(attempt, code, session) do
-    with :ok <- step(:account_binding, fn -> current_connection(attempt) end),
-         :ok <- step(:account_binding, fn -> current_onboarding(attempt) end),
-         {:ok, _} <- step(:session, fn -> Monolith.Owner.verify_session(session) end) do
-      exchange_code(attempt, code)
-    end
-  end
+      {:error, r} when r in [:wrong_account, :revoked] ->
+        ConnectionDiagnostics.failure(:account_binding, :wrong_account)
 
-  defp commit(attempt, identity, refresh) do
-    OAuth.commit(attempt.id, fn -> publish(attempt, identity, refresh) end)
-  end
+      {:error, :forbidden} ->
+        ConnectionDiagnostics.failure(:consent, :forbidden)
 
-  defp publish(attempt, identity, refresh) do
-    with :ok <- same_account(attempt, identity.subject),
-         :ok <- current_onboarding(attempt),
-         {:ok, account} <- accept(attempt, identity, refresh),
-         :ok <- continue_onboarding(attempt) do
-      {:ok, account}
-    end
-  end
+      {:error, :reconnect} ->
+        ConnectionDiagnostics.failure(:refresh_token, :reconnect)
 
-  defp exchange_code(attempt, code) do
-    step(:token_exchange, fn ->
-      Access.provider().exchange_code(code, attempt.verifier, attempt.callback_url)
-    end)
-  end
+      {:error, {:identity, r}} ->
+        ConnectionDiagnostics.failure(:identity, r)
 
-  defp current_connection(attempt) do
-    case Mail.get_account(attempt.expected_account_id, actor: @owner) do
-      {:ok, %{generation: generation, status: status}}
-      when is_binary(attempt.expected_generation) and generation == attempt.expected_generation ->
-        if attempt.capability == :calendar and status == :disconnected,
-          do: {:error, :wrong_account},
-          else: :ok
+      {:error, {:keychain, r}} ->
+        ConnectionDiagnostics.failure(:keychain, r)
+
+      {:error, r} ->
+        ConnectionDiagnostics.failure(:token_exchange, r)
 
       _ ->
-        {:error, :wrong_account}
+        ConnectionDiagnostics.failure(:connection, :unavailable)
     end
   end
 
@@ -127,30 +97,6 @@ defmodule Monolith.Mail.OAuthExchange do
     end
   end
 
-  defp capability_scopes(:gmail, _), do: :ok
-
-  defp capability_scopes(:calendar, tokens),
-    do: if(Google.calendar_authorized?(tokens), do: :ok, else: {:error, :forbidden})
-
-  defp accept(attempt, identity, refresh) do
-    Access.accept(
-      attempt.workspace_id,
-      identity,
-      refresh,
-      attempt.capability,
-      attempt.expected_generation,
-      publication_fence(attempt, identity.subject)
-    )
-  end
-
-  defp publication_fence(%{expected_account_id: expected} = attempt, subject)
-       when expected in [nil, ""] do
-    Map.get(attempt.connection_snapshot.value, :crypto.hash(:sha256, subject), :absent)
-  end
-
-  defp publication_fence(attempt, _subject),
-    do: %{id: attempt.expected_account_id, generation: attempt.expected_generation}
-
   defp step(stage, fun), do: ConnectionDiagnostics.step(stage, fun)
 
   defp consent(params), do: if(is_nil(params["error"]), do: :ok, else: {:error, :denied})
@@ -165,44 +111,11 @@ defmodule Monolith.Mail.OAuthExchange do
     end
   end
 
-  defp same_account(%{capability: :calendar} = attempt, subject) do
-    case Mail.get_account(attempt.expected_account_id, actor: @owner) do
-      {:ok, %{subject: ^subject, generation: generation, status: status}}
-      when generation == attempt.expected_generation and status != :disconnected ->
-        :ok
-
-      _ ->
-        {:error, :wrong_account}
-    end
-  end
-
-  defp same_account(%{expected_account_id: expected}, _) when expected in [nil, ""], do: :ok
-
-  defp same_account(%{expected_account_id: id, expected_generation: expected}, subject) do
-    case Mail.get_account(id, actor: @owner) do
-      {:ok, %{subject: ^subject, generation: generation}}
-      when is_nil(expected) or expected == generation ->
-        :ok
-
-      _ ->
-        {:error, :wrong_account}
-    end
-  end
-
-  defp refresh_token(%{refresh_token: token}, _) when is_binary(token) and byte_size(token) > 0,
-    do: {:ok, token}
-
-  defp refresh_token(_, subject) do
-    case Mail.find_account(subject, actor: @owner) do
-      {:ok, %{id: _}} -> {:ok, :reuse_existing}
-      _ -> {:error, :reconnect}
-    end
-  end
-
   defp public(attempt),
     do:
       Map.take(attempt, [
         :workspace_id,
+        :membership_id,
         :capability,
         :origin,
         :expected_account_id,

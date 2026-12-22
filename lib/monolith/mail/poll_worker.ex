@@ -6,23 +6,38 @@ defmodule Monolith.Mail.PollWorker do
     unique: [
       period: 180,
       fields: [:worker, :args],
-      states: [:available, :scheduled, :executing, :retryable]
-    ]
+      keys: [:account_id, :generation],
+      states: [:available, :scheduled, :retryable]
+    ],
+    replace: [available: [:args], scheduled: [:args], retryable: [:args]]
 
   @impl true
   def perform(%Oban.Job{args: %{"account_id" => id, "generation" => generation}} = job) do
     policy = Monolith.Caching.policy!(:gmail)
     account = Monolith.Mail.get_account!(id, actor: %{role: :local_owner})
 
-    if account.generation == generation and (job.attempt > 1 or due?(account, policy)) do
-      poll(id, generation)
+    revision = Map.get(job.args, "mailbox_revision", 0)
+
+    if account.generation == generation and account.mailbox_revision == revision and
+         (job.attempt > 1 or due?(account, policy)) do
+      poll(account, revision)
     else
       :ok
     end
   end
 
-  defp poll(id, generation) do
-    case Monolith.Mail.poll(id, generation, actor: %{role: :mail_service, account_id: id}) do
+  defp poll(account, revision) do
+    scope = %{
+      account_id: account.id,
+      generation: account.generation,
+      mailbox_revision: revision,
+      workspace_id: nil,
+      membership_id: nil
+    }
+
+    actor = %{role: :mail_service, account_id: account.id, mail_read_scope: scope}
+
+    case Monolith.Mail.poll(account.id, account.generation, actor: actor) do
       {:ok, %{error: :rate_limited}} ->
         :ok
 
@@ -48,7 +63,11 @@ defmodule Monolith.Mail.PollWorker do
   def due?(_, _policy), do: false
 
   def enqueue(account) do
-    %{account_id: account.id, generation: account.generation}
+    %{
+      account_id: account.id,
+      generation: account.generation,
+      mailbox_revision: account.mailbox_revision
+    }
     |> new()
     |> Oban.insert()
   end

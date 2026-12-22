@@ -2,7 +2,7 @@ defmodule Monolith.Owner.Actions do
   @moduledoc false
   use Ash.Resource.Actions.Implementation
   alias Monolith.Owner
-  alias Monolith.Security.Vault
+  alias Monolith.Security.{SessionLifecycle, Vault}
   @service [actor: %{role: :owner_auth_service}]
   @lifetime 12 * 60 * 60
 
@@ -50,6 +50,7 @@ defmodule Monolith.Owner.Actions do
 
   defp execute(:verify_digest, %{digest: digest}) do
     with true <- Vault.open?(),
+         true <- SessionLifecycle.open?(digest),
          {:ok, credential} when not is_nil(credential) <- Owner.read_credential(@service),
          {:ok, session} when not is_nil(session) <- Owner.find_session(digest, @service),
          :gt <- DateTime.compare(session.expires_at, DateTime.utc_now()) do
@@ -126,19 +127,26 @@ defmodule Monolith.Owner.Actions do
     end
   end
 
+  @doc false
+  def revoke_transition(digest, delete) do
+    result = SessionLifecycle.revoke(digest, delete)
+    if is_tuple(result) and elem(result, 0) == :ok, do: disconnect(digest)
+    result
+  end
+
+  defp disconnect(digest) do
+    topic = topic(digest)
+
+    Phoenix.PubSub.broadcast(Monolith.PubSub, topic, %Phoenix.Socket.Broadcast{
+      topic: topic,
+      event: "disconnect",
+      payload: %{}
+    })
+  end
+
   defp revoke(session) do
     case Owner.delete_session(session, @service) do
       :ok ->
-        Phoenix.PubSub.broadcast(
-          Monolith.PubSub,
-          topic(session.digest),
-          %Phoenix.Socket.Broadcast{
-            topic: topic(session.digest),
-            event: "disconnect",
-            payload: %{}
-          }
-        )
-
         {:ok, true}
 
       _ ->

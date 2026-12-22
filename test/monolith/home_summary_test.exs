@@ -148,15 +148,10 @@ defmodule Monolith.HomeSummaryTest do
   end
 
   defp account(name) do
-    Mail.save_connection!(
-      %{
-        id: Ash.UUID.generate(),
-        subject: "home-summary-#{name}",
-        email: "#{name}@example.test",
-        generation: Ash.UUID.generate()
-      },
-      actor: @owner
-    )
+    Monolith.TestGoogleGrant.create!(%{
+      subject: "home-summary-#{name}",
+      email: "#{name}@example.test"
+    })
   end
 
   defp organization(login, status, error) do

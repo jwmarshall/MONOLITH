@@ -6,14 +6,29 @@ defmodule Monolith.Architecture.Source do
   def parse!(sources) do
     Enum.reduce(
       Enum.sort(sources),
-      %{references: [], calls: [], definitions: MapSet.new(), async: [], workers: MapSet.new()},
+      %{
+        references: [],
+        calls: [],
+        definitions: MapSet.new(),
+        declarations: [],
+        async: [],
+        workers: MapSet.new()
+      },
       fn
         {file, source}, index ->
           ast = Code.string_to_quoted!(source, file: file, columns: true)
 
           walk(
             ast,
-            %{module: nil, function: nil, aliases: %{}, imports: [], persistence: false},
+            %{
+              module: nil,
+              function: nil,
+              aliases: %{},
+              imports: [],
+              persistence: false,
+              action: nil,
+              resource: nil
+            },
             file,
             index
           )
@@ -46,12 +61,31 @@ defmodule Monolith.Architecture.Source do
     Enum.reduce([target | options], index, &walk(&1, env, file, &2))
   end
 
+  # A grouped alias is a reference to each qualified member, not to bare suffixes.
+  defp walk({:alias, meta, [{{:., _, [base, :{}]}, _, names}]}, env, file, index) do
+    Enum.reduce(names, index, fn member, acc ->
+      reference(acc, env, file, meta, grouped_alias(base, member, env))
+    end)
+  end
+
+  # Keep the owner of Ash code interfaces, including renamed generated functions.
+  defp walk({:resource, _, [target, [do: body]]}, env, file, index) do
+    index = walk(target, env, file, index)
+    walk(body, %{env | resource: resolve(target, env)}, file, index)
+  end
+
+  defp walk({kind, _, [action, [do: body]]}, env, file, index)
+       when kind in [:create, :update] and is_atom(action) do
+    walk(body, %{env | action: action}, file, index)
+  end
+
   defp walk({:defdelegate, meta, [head, options]}, env, file, index) do
     {name, args} = function_head(head)
     arity = length(args)
     defaults = Enum.count(args, &match?({:\\, _, _}, &1))
     target = resolve(Keyword.fetch!(options, :to), env)
     delegated_name = Keyword.get(options, :as, name)
+    index = declaration(index, env, file, meta, name)
 
     Enum.reduce((arity - defaults)..arity, index, fn callable_arity, acc ->
       env = %{env | function: {env.module, name, callable_arity}}
@@ -66,6 +100,7 @@ defmodule Monolith.Architecture.Source do
     {name, args} = function_head(head)
     arity = length(args)
     defaults = Enum.count(args, &match?({:\\, _, _}, &1))
+    index = if kind == :def, do: declaration(index, env, file, meta, name), else: index
 
     definitions =
       Enum.reduce(
@@ -94,12 +129,12 @@ defmodule Monolith.Architecture.Source do
         end
       end)
 
-    index = walk(head, env, file, index)
-    walk(body, env, file, note_worker(index, env, file, meta, name, arity))
+    index = walk_head_inputs(head, env, file, index)
+    function_body(body, env, file, note_worker(index, env, file, meta, name, arity))
   end
 
   defp walk({:|>, _, [left, {{:., _, [target, name]}, meta, args}]}, env, file, index) do
-    index = call(index, env, file, meta, resolve(target, env), name, length(args) + 1)
+    index = call(index, env, file, meta, resolve(target, env), name, [left | args])
     index = walk(target, env, file, index)
 
     Enum.reduce(
@@ -111,7 +146,7 @@ defmodule Monolith.Architecture.Source do
 
   defp walk({:|>, _, [left, {name, meta, args}]}, env, file, index)
        when is_atom(name) and is_list(args) do
-    index = local_call(index, env, file, meta, name, length(args) + 1)
+    index = local_call(index, env, file, meta, name, [left | args])
     Enum.reduce([left | args], index, &walk(&1, env, file, &2))
   end
 
@@ -130,7 +165,7 @@ defmodule Monolith.Architecture.Source do
        when is_atom(name) and is_list(args) do
     index =
       if resolve(kernel, env) in [Kernel, :erlang],
-        do: call(index, env, file, meta, resolve(target, env), name, length(args)),
+        do: call(index, env, file, meta, resolve(target, env), name, args),
         else: call(index, env, file, meta, resolve(kernel, env), :apply, 3)
 
     Enum.reduce([kernel, target | args], index, &walk(&1, env, file, &2))
@@ -138,7 +173,7 @@ defmodule Monolith.Architecture.Source do
 
   defp walk({{:., _, [target, name]}, meta, args}, env, file, index)
        when is_atom(name) and is_list(args) do
-    index = call(index, env, file, meta, resolve(target, env), name, length(args))
+    index = call(index, env, file, meta, resolve(target, env), name, args)
     index = note_lock(index, resolve(target, env), name, args, env)
     index = walk(target, env, file, index)
 
@@ -156,21 +191,27 @@ defmodule Monolith.Architecture.Source do
   # Supervision child specs and apply/3 can carry static MFA rather than a call.
   defp walk({:{}, meta, [target, name, args]} = ast, env, file, index)
        when is_atom(name) and is_list(args) do
-    index = call(index, env, file, meta, resolve(target, env), name, length(args))
+    index = call(index, env, file, meta, resolve(target, env), name, args)
     ast |> Tuple.to_list() |> Enum.reduce(index, &walk(&1, env, file, &2))
   end
 
   defp walk({:apply, meta, [target, name, args]}, env, file, index)
        when is_atom(name) and is_list(args) do
-    index = call(index, env, file, meta, resolve(target, env), name, length(args))
+    index = call(index, env, file, meta, resolve(target, env), name, args)
     Enum.reduce([target | args], index, &walk(&1, env, file, &2))
   end
 
   defp walk({name, meta, args}, env, file, index)
        when is_atom(name) and is_list(meta) and is_list(args) do
-    index = local_call(index, env, file, meta, name, length(args))
+    index = local_call(index, env, file, meta, name, args)
     Enum.reduce(args, index, &walk(&1, env, file, &2))
   end
+
+  # Unparenthesized zero-arity calls share their syntax with variables. Index
+  # candidates for the small projection graph; only defined helpers have bodies.
+  defp walk({name, meta, nil}, %{module: Monolith.Google.Credentials} = env, file, index)
+       when is_atom(name) and is_list(meta),
+       do: local_call(index, env, file, meta, name, [])
 
   defp walk(nodes, env, file, index) when is_list(nodes),
     do: Enum.reduce(nodes, index, &walk(&1, env, file, &2))
@@ -199,12 +240,10 @@ defmodule Monolith.Architecture.Source do
     %{env | aliases: Map.put(env.aliases, first, Module.concat(module, first))}
   end
 
-  # Trusted local-source alias expansion; this parser does not accept untrusted submissions.
-  # sobelow_skip ["DOS.ModuleConcat"]
+  # Group suffixes are literal even if a same-named alias already exists.
   defp bindings({:alias, _, [{{:., _, [base, :{}]}, _, names}]}, env) do
     Enum.reduce(names, env, fn name, acc ->
-      module = Module.concat(resolve(base, env), resolve(name, %{env | aliases: %{}}))
-      put_alias(acc, module, nil)
+      put_alias(acc, grouped_alias(base, name, env), nil)
     end)
   end
 
@@ -217,6 +256,11 @@ defmodule Monolith.Architecture.Source do
   end
 
   defp bindings(_node, env), do: env
+
+  # Trusted local-source alias expansion; this parser does not accept untrusted submissions.
+  # sobelow_skip ["DOS.ModuleConcat"]
+  defp grouped_alias(base, member, env),
+    do: Module.concat(resolve(base, env), resolve(member, %{env | aliases: %{}}))
 
   defp put_alias(env, nil, _as), do: env
 
@@ -264,16 +308,45 @@ defmodule Monolith.Architecture.Source do
   defp resolve(module, _env) when is_atom(module), do: module
   defp resolve(_ast, _env), do: nil
 
+  defp walk_head_inputs({:when, _, [head | guards]}, env, file, index),
+    do: walk(guards, env, file, walk_head_inputs(head, env, file, index))
+
+  defp walk_head_inputs({_name, _, args}, env, file, index),
+    do: walk(args, env, file, index)
+
   defp function_head({:when, _, [head | _]}), do: function_head(head)
   defp function_head({name, _, args}), do: {name, args || []}
 
-  defp reference(index, env, file, meta, target) do
-    entry = entry(env, file, meta) |> Map.merge(%{target: target, persistence: env.persistence})
+  # Only literal entries in a returned child list express supervision. A reference
+  # in a helper call or elsewhere in the same function is not a child spec.
+  defp function_body([do: children], %{function: {_, :runtime_children, 0}} = env, file, index)
+       when is_list(children) do
+    Enum.reduce(children, index, fn
+      {{:__aliases__, meta, _} = child, options}, acc when is_list(options) ->
+        acc = reference(acc, env, file, meta, resolve(child, env), true)
+        walk(options, env, file, acc)
+
+      {:__aliases__, meta, _} = child, acc ->
+        reference(acc, env, file, meta, resolve(child, env), true)
+
+      other, acc ->
+        walk(other, env, file, acc)
+    end)
+  end
+
+  defp function_body(body, env, file, index), do: walk(body, env, file, index)
+
+  defp reference(index, env, file, meta, target, child? \\ false) do
+    entry =
+      entry(env, file, meta)
+      |> Map.merge(%{target: target, persistence: env.persistence, child?: child?})
+
     %{index | references: [entry | index.references]}
   end
 
-  defp local_call(index, env, file, meta, name, arity) do
-    index = call(index, env, file, meta, env.module, name, arity)
+  defp local_call(index, env, file, meta, name, args) do
+    arity = if is_integer(args), do: args, else: length(args)
+    index = call(index, env, file, meta, env.module, name, args)
 
     Enum.reduce(env.imports, index, fn {module, options}, acc ->
       only = Keyword.get(options, :only)
@@ -281,15 +354,50 @@ defmodule Monolith.Architecture.Source do
 
       if (is_nil(only) or (is_list(only) and {name, arity} in only)) and
            {name, arity} not in except,
-         do: call(acc, env, file, meta, module, name, arity),
+         do: call(acc, env, file, meta, module, name, args),
          else: acc
     end)
   end
 
+  defp declaration(index, env, file, meta, name) do
+    site = Map.put(entry(env, file, meta), :name, name)
+    %{index | declarations: [site | index.declarations]}
+  end
+
+  defp call(index, env, file, meta, target, name, args) when is_list(args) do
+    entry =
+      entry(env, file, meta)
+      |> Map.merge(%{
+        target: target,
+        name: name,
+        arity: length(args),
+        field?: Keyword.get(meta, :no_parens, false),
+        arguments: args,
+        first_module: resolve(List.first(args), env),
+        action: env.action,
+        resource: env.resource
+      })
+
+    entry =
+      if target in [Ecto.Query, Monolith.Repo] and
+           name not in [:rollback, :transaction, :transact] do
+        {_ast, modules} = Macro.prewalk(args, MapSet.new(), &lock_target(&1, &2, env))
+        Map.put(entry, :query_modules, modules)
+      else
+        entry
+      end
+
+    record_call(index, entry)
+  end
+
   defp call(index, env, file, meta, target, name, arity) do
     entry = entry(env, file, meta) |> Map.merge(%{target: target, name: name, arity: arity})
+    record_call(index, entry)
+  end
+
+  defp record_call(index, entry) do
     index = %{index | calls: [entry | index.calls]}
-    if async?(target, name), do: %{index | async: [entry | index.async]}, else: index
+    if async?(entry.target, entry.name), do: %{index | async: [entry | index.async]}, else: index
   end
 
   defp note_worker(index, env, file, meta, :perform, 1) do
@@ -364,7 +472,14 @@ defmodule Monolith.Architecture.Source do
     target in [Task, Task.Supervisor] or
       name in [:spawn, :spawn_link, :spawn_monitor, :start_async, :assign_async] or
       (target in [Process, :erlang, :timer] and
-         name in [:send_after, :send_interval, :apply_after, :apply_interval])
+         name in [
+           :start_timer,
+           :send_after,
+           :send_interval,
+           :apply_after,
+           :apply_interval,
+           :apply_repeatedly
+         ])
   end
 
   defp entry(env, file, meta),

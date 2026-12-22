@@ -25,12 +25,13 @@ Stack: Phoenix LiveView, Ash/AshSqlite over Ecto/SQLite, and Tailwind.
   rather than creating a predetermined starter. One reusable Google connection can appear in
   several workspaces, and a workspace can contain several accounts. Keep account/integration
   tiles separate; workspace removal is not global disconnect.
-- The current slice is read-only Gmail and opt-in Google Calendar: per-account browser-local
-  today's agendas on Home and workspaces, selected/shared calendars, no calendar writes.
-  Reuse Google connections with explicit Calendar consent; Calendar health is independent of Gmail.
-  Organizing mail, drafting, sending and projects
-  are outside current scope, not an implicit roadmap. Revisit only on a fresh user request;
-  any future project must belong to one account with explicit/manual thread membership.
+- Gmail starts read-only. The reply-and-organize scope requires separate, per-account
+  write consent: label, mark important, move to Spam or Trash at conversation level;
+  star, reply, reply all or forward at message level. Never permanently delete mail.
+  Gmail owns saved drafts; only explicit Send authorizes sending. See docs/GMAIL.md.
+- Calendar remains separately authorized and read-only: per-account browser-local agendas,
+  including selected/shared calendars. Calendar health is independent of Gmail.
+  Projects remain out of scope.
 - Read-only GitHub.com personal/organization installations and repository selections can
   belong to several workspaces. Home keeps bounded PR, issue and recent Actions readouts
   separate by installation owner; workspace selections filter those snapshots, never a

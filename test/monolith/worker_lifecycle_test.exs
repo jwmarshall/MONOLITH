@@ -49,7 +49,7 @@ defmodule Monolith.WorkerLifecycleTest.Calendar do
 
   alias Monolith.Calendar
   alias Monolith.Calendar.{PollWorker, State}
-  alias Monolith.Google.Access
+  alias Monolith.TestGoogleGrant
   alias Monolith.WorkerLifecycleTest.CalendarProvider
 
   @owner %{role: :local_owner}
@@ -77,7 +77,7 @@ defmodule Monolith.WorkerLifecycleTest.Calendar do
     accounts =
       for subject <- ["worker-calendar-a", "worker-calendar-b"] do
         {:ok, account} =
-          Access.accept(
+          TestGoogleGrant.accept(
             workspace.id,
             %{subject: subject, email: subject <> "@example.invalid"},
             "token-" <> subject,

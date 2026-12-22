@@ -67,6 +67,42 @@ defmodule Monolith.Security.DatabaseMigration do
     _ -> {:error, :export_failed}
   end
 
+  @doc "Authorize legacy keychain import against the stopped, verified encrypted export."
+  def authorize_legacy_import(path, key) when is_binary(key) do
+    with_handle(path, :readonly, fn handle ->
+      with true <- Database.cipher_available?(handle),
+           :ok <- key(handle, key),
+           true <- legacy_client_schema?(handle) do
+        :ok
+      else
+        _ -> {:error, :legacy_import_refused}
+      end
+    end)
+  end
+
+  def authorize_legacy_import(_path, _key), do: {:error, :legacy_import_refused}
+
+  defp legacy_client_schema?(handle) do
+    case Database.rows(
+           handle,
+           "SELECT type FROM sqlite_schema WHERE name = 'google_client_states' COLLATE NOCASE"
+         ) do
+      {:ok, []} -> true
+      {:ok, [["table"]]} -> legacy_client_marker?(handle)
+      _ -> false
+    end
+  end
+
+  defp legacy_client_marker?(handle) do
+    with {:ok, [[1, "legacy", epoch]]} when is_binary(epoch) <-
+           Database.rows(handle, "SELECT id, phase, epoch FROM google_client_states LIMIT 2"),
+         {:ok, ^epoch} <- Ecto.UUID.cast(epoch) do
+      true
+    else
+      _ -> false
+    end
+  end
+
   def verify(path, key) do
     with :ok <- with_handle(path, :readonly, &verify_handle(&1, key)),
          true <- rejects?(path, nil),

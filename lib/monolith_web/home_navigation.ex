@@ -12,6 +12,9 @@ defmodule MonolithWeb.HomeNavigation do
   def connections_path(provider), do: "/connections/#{provider}"
 
   def mail_path(mail, changes \\ %{}) do
+    changed_thread? =
+      Map.has_key?(changes, :thread_id) && changes.thread_id != Map.get(mail, :thread_id)
+
     mail = Map.merge(mail, changes)
 
     base =
@@ -20,8 +23,15 @@ defmodule MonolithWeb.HomeNavigation do
         else:
           workspace_path(mail.workspace_id) <> "/accounts/" <> segment(mail.account_id) <> "/mail"
 
-    base = if mail.thread_id, do: base <> "/threads/" <> segment(mail.thread_id), else: base
-    query(base, q: mail.query, page_token: mail.page_token)
+    thread_id = Map.get(mail, :thread_id)
+    base = if thread_id, do: base <> "/threads/" <> segment(thread_id), else: base
+    draft = !changed_thread? && thread_id && Map.get(mail, :draft)
+
+    if draft do
+      query(base, draft: draft, membership: Map.get(mail, :draft_membership))
+    else
+      query(base, q: Map.get(mail, :query), page_token: Map.get(mail, :page_token))
+    end
   end
 
   def current(%{assigns: %{destination: destination}}), do: path(destination)
@@ -95,6 +105,8 @@ defmodule MonolithWeb.HomeNavigation do
       params = %{
         "workspace_id" => mail.workspace_id,
         "account_id" => mail.account_id,
+        "draft" => Map.get(mail, :draft),
+        "membership" => Map.get(mail, :draft_membership),
         "thread_id" => mail.thread_id,
         "q" => mail.query,
         "page_token" => mail.page_token
@@ -153,6 +165,10 @@ defmodule MonolithWeb.HomeNavigation do
          {:ok, token} <- text(params["page_token"], 2048),
          {:ok, thread} <- thread(params["thread_id"]),
          {:ok, workspace} <- uuid(params["workspace_id"]),
+         {:ok, draft} <- locator(params["draft"]),
+         {:ok, membership} <- locator(params["membership"]),
+         true <- is_nil(membership) || (action == :workspace_thread && is_binary(draft)),
+         true <- action != :workspace_thread || is_nil(draft) || is_binary(membership),
          {:ok, account} <- uuid(params["account_id"]),
          {:ok, organization} <- uuid(params["organization_id"]) do
       {:ok,
@@ -165,10 +181,14 @@ defmodule MonolithWeb.HomeNavigation do
          workspace_id: workspace,
          account_id: account,
          organization_id: organization,
-         query: query,
-         page_token: token,
+         query: if(is_nil(draft), do: query),
+         page_token: if(is_nil(draft), do: token),
+         draft: draft,
+         draft_membership: membership,
          thread_id: thread
        }}
+    else
+      _ -> :error
     end
   end
 
@@ -178,9 +198,12 @@ defmodule MonolithWeb.HomeNavigation do
   defp keys(action) when action in [:workspace, :integration_add], do: ["workspace_id"]
   defp keys(:workspace_github), do: ["workspace_id", "organization_id"]
   defp keys(:inbox), do: ["account_id", "q", "page_token"]
-  defp keys(:thread), do: ["account_id", "thread_id", "q", "page_token"]
+  defp keys(:thread), do: ["account_id", "thread_id", "q", "page_token", "draft", "membership"]
   defp keys(:workspace_inbox), do: ["workspace_id", "account_id", "q", "page_token"]
-  defp keys(:workspace_thread), do: ["workspace_id", "account_id", "thread_id", "q", "page_token"]
+
+  defp keys(:workspace_thread),
+    do: ["workspace_id", "account_id", "thread_id", "q", "page_token", "draft", "membership"]
+
   defp keys(_action), do: []
 
   defp provider(%{"provider" => provider})
@@ -240,6 +263,10 @@ defmodule MonolithWeb.HomeNavigation do
   end
 
   defp text(_, _), do: :error
+  defp locator(nil), do: {:ok, nil}
+  defp locator(value) when is_binary(value) and byte_size(value) == 36, do: Ecto.UUID.cast(value)
+  defp locator(_), do: :error
+
   defp uuid(nil), do: {:ok, nil}
   defp uuid(value) when is_binary(value), do: Ecto.UUID.cast(value)
   defp uuid(_), do: :error

@@ -23,9 +23,8 @@ while workspace and Connections layouts retain their existing controls and healt
    retain Gmail alone. The account's email is shown before consent; choose that same
    Google account. Later, **Connections → Calendar** offers the same opt-in authorization
    for an existing Google account with an explicitly selected receiving workspace.
-   This reuses the same Google subject and Keychain item, not a second identity or owner
-   login. Choosing another Google identity is rejected. Granting Calendar also retains
-   read-only Gmail access.
+   This reuses the same Google identity, not a second owner login. Choosing another
+   Google identity is rejected. Calendar permission does not enable Gmail writing.
 5. Consent started in onboarding returns to `/onboarding/calendar`, where the browser
    requests a queued first read for its local day and shows the calendar selection inline.
    Google's selected calendars seed the selection, including shared calendars. Save your
@@ -54,11 +53,11 @@ while retaining job uniqueness and all rate-limit cooldowns. Every browser reque
 10-second deadline covering both fetch and response-body reading. Failure or timeout keeps
 edits, exposes recovery, and does not automatically retry; it does not cancel queued work.
 
-Calendar consent is never requested automatically. Denying the optional consent leaves
-an existing Gmail connection intact. A normal Gmail reconnect disables Calendar locally;
-explicitly authorize Calendar again afterward. Calendar failures have their own health and
-freshness, rather than overwriting Gmail's unread count or sync errors. A global Google
-credential failure can still require reconnecting the shared connection.
+Calendar consent is never requested automatically. Enabling Gmail writing on the same
+identity must preserve previously granted Calendar access, selections (including an empty
+selection), day, time zone and cooldown. Losing a required Calendar scope stops Calendar;
+it does not erase the user's choices. Calendar failures have their own health and freshness.
+A global Google credential failure can still require reconnecting the shared connection.
 
 The browser's `/onboarding/project` and `/onboarding/authentication` steps include the
 Calendar API and both scopes above alongside Gmail setup. The optional stopped-terminal

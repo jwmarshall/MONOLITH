@@ -1,12 +1,15 @@
 defmodule Monolith.TestSupport.BackgroundWork do
   @moduledoc false
+  import Ecto.Query
+  alias Monolith.ConnectionDiagnostics.Worker, as: DiagnosticWorker
+  alias Monolith.Mail.{DisconnectWorker, ReadWorker}
+  alias Monolith.Repo
+  alias Oban.Job
 
   def complete(view) do
-    # Test callers configure fake providers. Never drain :gemini here: waiting for
-    # a readout must not execute a paid render. OAuth one-shot jobs remain explicit.
+    # Complete only operations actually observed by this view. Sibling mail
+    # reads, accepted sends, other diagnostics and paid renders stay untouched.
     Enum.each(1..3, fn _ ->
-      Oban.drain_queue(queue: :diagnostics, with_scheduled: true)
-      Oban.drain_queue(queue: :gmail, with_scheduled: true)
       assigns = :sys.get_state(view.pid).socket.assigns
 
       for {provider, key} <- [
@@ -14,23 +17,65 @@ defmodule Monolith.TestSupport.BackgroundWork do
             gemini: :gemini_diagnostic,
             github: :github_diagnostic
           ],
-          %{token: token} <- [assigns[key]] do
+          %{id: id, token: token} <- [assigns[key]] do
+        perform_named(DiagnosticWorker, %{"id" => id})
         send(view.pid, {:connection_diagnostic, provider, token})
       end
 
-      for id <- mail_operations(assigns[:mail]), do: send(view.pid, {:mail_operation, id})
+      for {worker, id} <- mail_operations(assigns[:mail]) do
+        perform_named(worker, %{"operation_id" => id})
+        send(view.pid, {:mail_operation, id})
+      end
+
       Phoenix.LiveViewTest.render(view)
     end)
 
     Phoenix.LiveViewTest.render(view)
   end
 
+  def complete_disconnect(id), do: perform_named(DisconnectWorker, %{"operation_id" => id})
+
   defp mail_operations(nil), do: []
 
   defp mail_operations(mail) do
-    [mail[:task], command_id(mail[:command]), credential_id(mail[:credential_check])]
-    |> Enum.filter(&is_binary/1)
+    [
+      {ReadWorker, mail[:task]},
+      {DisconnectWorker, command_id(mail[:command])},
+      {ReadWorker, credential_id(mail[:credential_check])}
+    ]
+    |> Enum.filter(fn {_, id} -> is_binary(id) end)
     |> Enum.uniq()
+  end
+
+  defp perform_named(worker, args) do
+    name = Oban.Worker.to_string(worker)
+
+    query =
+      from j in Job,
+        where:
+          j.worker == ^name and j.args == ^args and
+            j.state in ["available", "scheduled", "retryable"],
+        limit: 1
+
+    case Repo.one(query) do
+      nil ->
+        :ok
+
+      job ->
+        now = DateTime.utc_now()
+
+        job =
+          job
+          |> Ecto.Changeset.change(
+            state: "executing",
+            attempted_at: now,
+            attempt: job.attempt + 1
+          )
+          |> Repo.update!()
+
+        :ok = Oban.Testing.perform_job(job, repo: Repo, engine: Oban.Engines.Lite)
+        :ok = Oban.Engine.complete_job(Oban.config(), job)
+    end
   end
 
   defp command_id({_account, id}), do: id

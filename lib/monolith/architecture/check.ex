@@ -12,15 +12,16 @@ defmodule Monolith.Architecture.Check do
   Review and runtime tests remain necessary for those paths and for authorization,
   secret safety, durable admission and one-shot execution semantics.
 
-  A selected provider module is not itself I/O; dynamic `provider().request(...)`
-  dispatch is outside the static call graph. Private persistence checks recognize
-  inline resources in Ash query/changeset/read/write syntax, not resources flowing
-  through variables. Lock checks inspect module identities in the lock argument,
+  A configured provider is not itself I/O. The mail rules restrict known provider
+  selectors, callback names, grant declarations, raw database access and privileged
+  entry points, but do not infer arbitrary dynamic targets or evaluate Ash macros.
+  General persistence checks recognize inline resources, not arbitrary variables.
+  Lock checks inspect module identities in the lock argument,
   not unrelated calls inside its protected callback; computed identities require
   review. Legitimate Ash resource/type references and infrastructure Repo use remain allowed.
   """
 
-  alias Monolith.Architecture.Source
+  alias Monolith.Architecture.{CheckCredentials, MailBoundary, Source}
 
   # Exact infrastructure references, not an exemption for either namespace.
   @composition [
@@ -51,9 +52,15 @@ defmodule Monolith.Architecture.Check do
   ]
 
   def check(sources) do
-    index = Source.parse!(sources)
+    {config, code} =
+      Enum.split_with(sources, fn {path, _} -> String.starts_with?(path, "config/") end)
 
-    (reference_violations(index) ++ call_violations(index) ++ ui_violations(index))
+    index = Source.parse!(code)
+
+    (reference_violations(index) ++
+       call_violations(index) ++
+       ui_violations(index) ++
+       MailBoundary.check(index) ++ CheckCredentials.check(index, config))
     |> Enum.uniq_by(&{&1.rule, &1.file, &1.line, &1.message})
     |> Enum.sort_by(&{&1.file, &1.line, &1.rule, &1.message})
   end
@@ -62,9 +69,8 @@ defmodule Monolith.Architecture.Check do
   # This is not a runtime input or a symlink-confinement boundary.
   # sobelow_skip ["Traversal.FileModule"]
   def sources(root \\ ".") do
-    root
-    |> Path.join("lib/**/*.ex")
-    |> Path.wildcard()
+    ["lib/**/*.ex", "config/*.exs"]
+    |> Enum.flat_map(&Path.wildcard(Path.join(root, &1)))
     |> Enum.sort()
     |> Enum.map(&{Path.relative_to(&1, root), File.read!(&1)})
   end

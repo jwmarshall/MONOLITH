@@ -3,10 +3,10 @@ defmodule MonolithWeb.ConnectionsLiveTest do
   use Oban.Testing, repo: Monolith.Repo, engine: Oban.Engines.Lite
 
   import Phoenix.LiveViewTest
-  import Monolith.TestSupport.BackgroundWork, only: [complete: 1]
+  import Monolith.TestSupport.BackgroundWork, only: [complete: 1, complete_disconnect: 1]
 
   alias Ash.Resource.Info
-  alias Monolith.Integrations.Google.ClientCredentials
+  alias Monolith.Google.Credentials
   alias Monolith.Mail
   alias Monolith.Mail.{Account, ViewData}
   alias Monolith.TestSupport.{GeminiVault, OnboardingKeychain}
@@ -30,7 +30,8 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     @moduledoc false
 
     def start_link(owner) do
-      Agent.start_link(fn -> %{owner: owner, calls: [], blocked: [], get_results: %{}} end,
+      Agent.start_link(
+        fn -> %{owner: owner, calls: [], blocked: [], get_results: %{}} end,
         name: __MODULE__
       )
     end
@@ -41,11 +42,14 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     def block(operation), do: Agent.update(__MODULE__, &%{&1 | blocked: [operation]})
     def unblock, do: Agent.update(__MODULE__, &%{&1 | blocked: []})
 
+    def seed(slot), do: get_result(slot, {:ok, "refresh:" <> slot})
+
     def get_result(id, result),
       do: Agent.update(__MODULE__, &put_in(&1, [:get_results, id], result))
 
     def get(id) do
-      result = Agent.get(__MODULE__, &Map.get(&1.get_results, id, {:ok, "refresh:" <> id}))
+      result = Agent.get(__MODULE__, &Map.get(&1.get_results, id, {:error, :not_found}))
+
       result = record({:get, id}, result)
 
       case result do
@@ -55,8 +59,15 @@ defmodule MonolithWeb.ConnectionsLiveTest do
       end
     end
 
-    def put(id, _token), do: record({:put, id}, :ok)
-    def delete(id), do: record({:delete, id}, :ok)
+    def put(id, token) do
+      with :ok <- record({:put, id}, :ok), do: get_result(id, {:ok, token})
+    end
+
+    def delete(id) do
+      with :ok <- record({:delete, id}, :ok) do
+        Agent.update(__MODULE__, &%{&1 | get_results: Map.delete(&1.get_results, id)})
+      end
+    end
 
     @spec refresh(binary()) :: {:ok, Monolith.Google.OAuthProvider.tokens()}
     def refresh("refresh:" <> id),
@@ -141,10 +152,11 @@ defmodule MonolithWeb.ConnectionsLiveTest do
 
     Application.put_env(:monolith, :google_client_keychain, OnboardingKeychain)
 
-    :ok =
-      ClientCredentials.save(
+    {:ok, true} =
+      Monolith.Google.save_client_credentials(
         "synthetic-connection-client",
-        "synthetic-connection-secret"
+        "synthetic-connection-secret",
+        actor: @owner
       )
 
     previous_provider = Application.fetch_env(:monolith, :gmail_provider)
@@ -189,6 +201,67 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     }
   end
 
+  test "write permission is an explicit account-bound POST and never part of initial connect",
+       ctx do
+    previous = Application.fetch_env(:monolith, :gmail_writes_enabled)
+    on_exit(fn -> restore(:gmail_writes_enabled, previous) end)
+    Application.put_env(:monolith, :gmail_writes_enabled, false)
+    {:ok, off, _} = live(ctx.conn, ~p"/connections/gmail")
+    refute has_element?(off, "input[name=capability][value=write]")
+
+    Application.put_env(:monolith, :gmail_writes_enabled, true)
+    {:ok, view, _} = live(ctx.conn, ~p"/connections/gmail")
+
+    form =
+      "#connection-account-#{ctx.healthy.id} form.mail-grant-form[action='/oauth/google/start'][method=post]"
+
+    for {key, value} <- [
+          {"capability", "write"},
+          {"origin", "home"},
+          {"expected_account_id", ctx.healthy.id},
+          {"generation", ctx.healthy.generation}
+        ] do
+      assert has_element?(view, "#{form} input[name=#{key}][value='#{value}']")
+    end
+
+    assert has_element?(view, "#{form} input[name=_csrf_token]")
+
+    refute has_element?(
+             view,
+             "#{form} input[name=workspace_id], #{form} input[name=membership_id]"
+           )
+
+    refute has_element?(view, "#connection-account-#{ctx.reconnect.id} form.mail-grant-form")
+    refute has_element?(view, "#{form}[phx-submit]")
+    assert FakeIO.calls() == []
+  end
+
+  test "workspace consent carries its exact membership and a return parameter cannot grant write access",
+       ctx do
+    previous = Application.fetch_env(:monolith, :gmail_writes_enabled)
+    on_exit(fn -> restore(:gmail_writes_enabled, previous) end)
+    Application.put_env(:monolith, :gmail_writes_enabled, true)
+
+    {:ok, memberships} = Mail.workspace_accounts(ctx.workspace.id, actor: @owner)
+    membership = Enum.find(memberships, &(&1.account_id == ctx.healthy.id))
+    path = "/workspaces/#{ctx.workspace.id}/accounts/#{ctx.healthy.id}/mail"
+    {:ok, view, _} = live(ctx.conn, path)
+    render_patch(view, path <> "?writing=enabled")
+    assert_patch(view, path)
+    assert render(view) =~ "Gmail actions are not enabled."
+
+    for {key, value} <- [
+          {"origin", "workspace"},
+          {"membership_id", membership.id},
+          {"workspace_id", ctx.workspace.id},
+          {"expected_account_id", ctx.healthy.id}
+        ] do
+      assert has_element?(view, "form.mail-grant-form input[name=#{key}][value='#{value}']")
+    end
+
+    refute has_element?(view, "[data-filing], [data-mail-compose]")
+  end
+
   test "adding Gmail requires available Google client settings even with existing accounts",
        ctx do
     for failure <- [:not_found, :locked, :unavailable] do
@@ -213,20 +286,22 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     end
   end
 
-  test "Google panel recovers local client failures without changing retained account access",
+  test "Google panel recovers client failures without reauthorizing retained accounts",
        ctx do
-    accounts = account_state()
+    identities = account_identities()
     memberships = membership_state(ctx)
 
     for {failure, expected, signal, label} <- [
-          {:not_found, :not_connected, "offline", "No client settings"},
+          {:not_found, :invalid, "warning", "invalid"},
           {:locked, :locked, "warning", "locked"},
           {:unavailable, :unavailable, "warning", "unavailable"},
           {:invalid, :invalid, "warning", "invalid"}
         ] do
+      before = account_state()
+
       case failure do
         :not_found ->
-          assert :ok = ClientCredentials.delete()
+          OnboardingKeychain.fail(:not_found)
 
         :invalid ->
           Agent.update(OnboardingKeychain, fn state ->
@@ -254,7 +329,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
 
       refute has_element?(view, "#google-connection a[href='/connections/gmail']")
       refute html =~ "invalid-client-json"
-      assert account_state() == accounts
+      assert account_state() == before
       assert membership_state(ctx) == memberships
 
       OnboardingKeychain.fail(nil)
@@ -289,7 +364,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
       view |> element("#new-gmail-connection") |> render_click()
       assert has_element?(view, "#gmail-connection-modal #mail-workspace-new")
       assert has_element?(view, "#connection-account-#{ctx.reconnect.id}")
-      assert account_state() == accounts
+      assert_suspended_accounts(identities)
       assert membership_state(ctx) == memberships
       assert FakeIO.calls() == []
     end
@@ -297,7 +372,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
 
   test "Google saved POST return rechecks credentials instead of trusting its success query",
        ctx do
-    accounts = account_state()
+    identities = account_identities()
     memberships = membership_state(ctx)
     client = "synthetic-post-client"
     secret = "synthetic-post-secret"
@@ -310,11 +385,12 @@ defmodule MonolithWeb.ConnectionsLiveTest do
 
     target = redirected_to(response, 303)
     assert target == "/connections/google?google=saved"
-    assert {:ok, %{client_id: ^client, client_secret: ^secret}} = ClientCredentials.read()
+    assert {:ok, %{client_id: ^client, client_secret: ^secret}} = Credentials.read()
     OnboardingKeychain.fail(:not_found)
     {:ok, view, _} = live(recycle(response), target)
     html = complete(view)
-    assert has_element?(view, "#google-credential-signal[data-state=offline]")
+    assert has_element?(view, "#google-credential-signal[data-state=warning]")
+    assert has_element?(view, "#google-status", "invalid")
     refute has_element?(view, "#google-connection a[href='/connections/gmail']")
     view |> element("#connections-gmail") |> render_click()
     complete(view)
@@ -334,7 +410,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     view |> element("#google-connection button[phx-click='google:check']") |> render_click()
     complete(view)
     assert has_element?(view, "#google-credential-signal[data-state=ready]")
-    assert account_state() == accounts
+    assert_suspended_accounts(identities)
     assert membership_state(ctx) == memberships
     assert FakeIO.calls() == []
   end
@@ -361,7 +437,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
             %{
               client_id: "synthetic-connection-client",
               client_secret: "synthetic-connection-secret"
-            }} = ClientCredentials.read()
+            }} = Credentials.read()
 
     assert OnboardingKeychain.writes() == 1
     assert has_element?(view, "#google-credential-signal[data-state=ready]")
@@ -531,12 +607,12 @@ defmodule MonolithWeb.ConnectionsLiveTest do
        ctx do
     {:ok, view, _} = live(ctx.conn, ~p"/")
     view |> element("#show-workspaces") |> render_click()
-    status(ctx.reconnect, %{status: :ready, last_error: nil})
-    broadcast(ctx.reconnect.id)
+    status(ctx.limited, %{last_error: nil})
+    broadcast(ctx.limited.id)
 
-    refute has_element?(view, "#workspace-health-#{ctx.workspace.id} .workspace-card-problem")
-    refute has_element?(view, "#workspace-list", ctx.reconnect.email)
-    assert has_element?(view, "#workspace-health-#{ctx.other.id}", ctx.limited.email)
+    refute has_element?(view, "#workspace-health-#{ctx.other.id} .workspace-card-problem")
+    refute has_element?(view, "#workspace-list", ctx.limited.email)
+    assert has_element?(view, "#workspace-health-#{ctx.workspace.id}", ctx.reconnect.email)
 
     status(ctx.healthy, %{last_error: :keychain})
     broadcast(ctx.healthy.id)
@@ -561,7 +637,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     assert has_element?(view, "#mail-account-#{ctx.reconnect.id}", ctx.reconnect.email)
     refute has_element?(view, "#mail-account-#{ctx.limited.id}")
     refute has_element?(view, "#mail-account-#{ctx.available.id}")
-    refute has_element?(view, "#integration-add-panel, #mail-search, #mail-threads")
+    refute has_element?(view, "#integration-add-panel, .mail-search, #mail-threads")
 
     refute has_element?(view, ".integration-tile-open details, .integration-tile-open button")
     assert has_element?(view, "#detach-#{ctx.healthy.id}", "Remove from workspace")
@@ -644,7 +720,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
                "[value='#{ctx.reconnect.id}']"
            )
 
-    render_click(view, "mail:attach", %{"id" => ctx.reconnect.id})
+    render_click(view, "mail:attach", %{"id" => ctx.reconnect.id, "workspace_id" => ctx.other.id})
     refute member?(ctx.other, ctx.reconnect)
     refute has_element?(view, "#mail-account-#{ctx.reconnect.id}")
     assert FakeIO.calls() == []
@@ -664,7 +740,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     refute mail.loading
     assert socket(view).assigns.selected == nil
     assert socket(view).redirected == nil
-    refute has_element?(view, "#workspace-list, #workspace-landing, #mail-search, #mail-threads")
+    refute has_element?(view, "#workspace-list, #workspace-landing, .mail-search, #mail-threads")
 
     for connection <- [ctx.healthy, ctx.reconnect, ctx.limited, ctx.available] do
       assert has_element?(view, "#connection-account-#{connection.id}", connection.email)
@@ -807,7 +883,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     assert FakeIO.calls() == []
 
     view |> element("#mail-account-#{ctx.healthy.id} .home-account-open") |> render_click()
-    assert complete(view) =~ "Synthetic inbox #{ctx.healthy.id}"
+    assert complete(view) =~ "Synthetic inbox #{ctx.healthy.credential_slot}"
     ref = socket(view).assigns.mail.data_ref
     calls = FakeIO.calls()
 
@@ -831,7 +907,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     assert socket(view).assigns.mail.workspace_id == ctx.workspace.id
     assert socket(view).assigns.mail.scope == :workspace
     assert socket(view).assigns.mail.account_id == nil
-    refute has_element?(view, "#mail-search, #integration-add-panel")
+    refute has_element?(view, ".mail-search, #integration-add-panel")
     assert FakeIO.calls() == calls
     assert socket(view).redirected == nil
 
@@ -900,9 +976,9 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     refute has_element?(view, "#gmail-account-operation")
 
     assert FakeIO.calls() == [
-             {:get, ctx.healthy.id},
-             {:revoke, ctx.healthy.id},
-             {:delete, ctx.healthy.id}
+             {:get, ctx.healthy.credential_slot},
+             {:revoke, ctx.healthy.credential_slot},
+             {:delete, ctx.healthy.credential_slot}
            ]
   end
 
@@ -926,8 +1002,8 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     refute has_element?(view, "#mail-threads")
     view |> element("#mail-account-#{ctx.limited.id} .home-account-open") |> render_click()
     assert_late_operation_ignored(view, old_operation)
-    assert complete(view) =~ "Synthetic inbox #{ctx.limited.id}"
-    refute render(view) =~ "Synthetic inbox #{ctx.healthy.id}"
+    assert complete(view) =~ "Synthetic inbox #{ctx.limited.credential_slot}"
+    refute render(view) =~ "Synthetic inbox #{ctx.healthy.credential_slot}"
 
     view |> element("#show-workspaces") |> render_click()
     assert_late_operation_ignored(view, old_operation)
@@ -935,9 +1011,9 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     view |> element("#mail-account-#{ctx.healthy.id} .home-account-open") |> render_click()
     refute socket(view).assigns.mail.task == old_operation
     assert_late_operation_ignored(view, old_operation)
-    assert complete(view) =~ "Synthetic inbox #{ctx.healthy.id}"
+    assert complete(view) =~ "Synthetic inbox #{ctx.healthy.credential_slot}"
     assert_late_operation_ignored(view, old_operation)
-    refute render(view) =~ "Synthetic inbox #{ctx.limited.id}"
+    refute render(view) =~ "Synthetic inbox #{ctx.limited.credential_slot}"
   end
 
   test "switching providers preserves an accepted Gmail disconnect without showing Gmail on Gemini",
@@ -976,7 +1052,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     open_gmail_connections(view)
     disconnect(view, ctx.healthy)
 
-    assert {:ok, %{operation_id: operation_id, state: :pending}} =
+    assert {:ok, %{operation_id: operation_id, job_id: job_id, state: :pending}} =
              Mail.disconnect_status(ctx.healthy.id, actor: @owner)
 
     assert FakeIO.calls() == []
@@ -995,6 +1071,9 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     view |> element("#new-gmail-connection") |> render_click()
     assert has_element?(view, "#gmail-connection-modal #mail-connect-new select:not([disabled])")
     view |> element("#gmail-connection-modal button[type=button]") |> render_click()
+    job = Monolith.Repo.get!(Oban.Job, job_id)
+    assert job.args == %{"operation_id" => operation_id}
+    assert :ok = complete_disconnect(operation_id)
     complete(view)
     assert_late_operation_ignored(view, operation_id)
 
@@ -1015,9 +1094,9 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     refute has_element?(view, "#connection-account-#{ctx.healthy.id}")
 
     assert FakeIO.calls() == [
-             {:get, ctx.healthy.id},
-             {:revoke, ctx.healthy.id},
-             {:delete, ctx.healthy.id}
+             {:get, ctx.healthy.credential_slot},
+             {:revoke, ctx.healthy.credential_slot},
+             {:delete, ctx.healthy.credential_slot}
            ]
   end
 
@@ -1047,7 +1126,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     ]
 
     for {response, expected, label} <- cases do
-      FakeIO.get_result(ctx.reconnect.id, response)
+      FakeIO.get_result(ctx.reconnect.credential_slot, response)
       check_credentials(view, ctx.reconnect)
       html = complete(view)
       result = socket(view).assigns.mail.credential_checks[ctx.reconnect.id]
@@ -1070,7 +1149,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
       assert account_state() == before
     end
 
-    FakeIO.get_result(ctx.healthy.id, {:ok, private})
+    FakeIO.get_result(ctx.healthy.credential_slot, {:ok, private})
     check_credentials(view, ctx.healthy)
     complete(view)
     assert socket(view).assigns.mail.credential_checks[ctx.healthy.id].status == :accessible
@@ -1080,7 +1159,8 @@ defmodule MonolithWeb.ConnectionsLiveTest do
              Enum.sort([ctx.healthy.id, ctx.reconnect.id])
 
     assert FakeIO.calls() ==
-             List.duplicate({:get, ctx.reconnect.id}, length(cases)) ++ [{:get, ctx.healthy.id}]
+             List.duplicate({:get, ctx.reconnect.credential_slot}, length(cases)) ++
+               [{:get, ctx.healthy.credential_slot}]
   end
 
   test "credential diagnostic failures never expose raw vault errors or exceptions", ctx do
@@ -1093,7 +1173,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         for response <- responses do
-          FakeIO.get_result(ctx.healthy.id, response)
+          FakeIO.get_result(ctx.healthy.credential_slot, response)
           check_credentials(view, ctx.healthy)
           html = complete(view)
 
@@ -1113,7 +1193,9 @@ defmodule MonolithWeb.ConnectionsLiveTest do
 
     refute log =~ private
     assert account_state() == before
-    assert FakeIO.calls() == List.duplicate({:get, ctx.healthy.id}, length(responses))
+
+    assert FakeIO.calls() ==
+             List.duplicate({:get, ctx.healthy.credential_slot}, length(responses))
   end
 
   test "credential checks reject forged scope, provider, missing and disconnected account events",
@@ -1198,7 +1280,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     assert has_element?(view, "#check-credentials-#{ctx.limited.id}:not([disabled])")
     refute has_element?(view, "#gmail-account-operation")
     refute has_element?(view, "#check-credentials-#{ctx.limited.id}[aria-describedby]")
-    assert FakeIO.calls() == [{:get, ctx.healthy.id}]
+    assert FakeIO.calls() == [{:get, ctx.healthy.credential_slot}]
   end
 
   test "leaving and reentering Connections rejects a pending observation even during a new check",
@@ -1222,7 +1304,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     complete(view)
     assert_late_operation_ignored(view, old_operation)
     assert socket(view).assigns.mail.credential_checks[ctx.healthy.id].status == :accessible
-    assert FakeIO.calls() == [{:get, ctx.healthy.id}]
+    assert FakeIO.calls() == [{:get, ctx.healthy.credential_slot}]
   end
 
   test "reconnect during a pending check discards the old generation result", ctx do
@@ -1231,7 +1313,7 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     check_credentials(view, ctx.healthy)
     old_operation = pending_read_operation()
     assert FakeIO.calls() == []
-    reconnected = reconnect_generation(ctx.healthy)
+    reconnected = reconnect_generation(ctx)
     broadcast(ctx.healthy.id)
     complete(view)
     assert_late_operation_ignored(view, old_operation)
@@ -1246,7 +1328,12 @@ defmodule MonolithWeb.ConnectionsLiveTest do
              reconnected.generation
 
     assert socket(view).assigns.mail.credential_checks[ctx.healthy.id].status == :accessible
-    assert FakeIO.calls() == [{:get, ctx.healthy.id}]
+
+    assert FakeIO.calls() == [
+             {:put, reconnected.credential_slot},
+             {:delete, ctx.healthy.credential_slot},
+             {:get, reconnected.credential_slot}
+           ]
   end
 
   test "metadata changes invalidate only the changed account's credential observation", ctx do
@@ -1254,11 +1341,11 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     open_gmail_connections(view)
     check_credentials(view, ctx.healthy)
     complete(view)
-    FakeIO.get_result(ctx.limited.id, {:error, :locked})
+    FakeIO.get_result(ctx.limited.credential_slot, {:error, :locked})
     check_credentials(view, ctx.limited)
     complete(view)
     limited_check = socket(view).assigns.mail.credential_checks[ctx.limited.id]
-    reconnect_generation(ctx.healthy)
+    reconnected = reconnect_generation(ctx)
     broadcast(ctx.healthy.id)
     refute has_element?(view, "#credential-check-#{ctx.healthy.id}")
     assert socket(view).assigns.mail.credential_checks[ctx.limited.id] == limited_check
@@ -1268,7 +1355,13 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     broadcast(ctx.limited.id)
     refute has_element?(view, "#credential-check-#{ctx.limited.id}")
     assert socket(view).assigns.mail.credential_checks == %{}
-    assert FakeIO.calls() == [{:get, ctx.healthy.id}, {:get, ctx.limited.id}]
+
+    assert FakeIO.calls() == [
+             {:get, ctx.healthy.credential_slot},
+             {:get, ctx.limited.credential_slot},
+             {:put, reconnected.credential_slot},
+             {:delete, ctx.healthy.credential_slot}
+           ]
   end
 
   defp open_gmail_connections(view) do
@@ -1292,6 +1385,19 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     Enum.map(Mail.list_accounts!(actor: @owner), fn account ->
       Map.take(account, Enum.map(Info.attributes(Account), & &1.name))
     end)
+  end
+
+  defp account_identities do
+    account_state() |> Enum.map(&Map.take(&1, [:id, :subject, :email])) |> Enum.sort_by(& &1.id)
+  end
+
+  defp assert_suspended_accounts(identities) do
+    assert account_identities() == identities
+
+    assert Enum.all?(account_state(), fn account ->
+             account.status == :reconnect and not account.write_enabled and
+               not account.calendar_enabled
+           end)
   end
 
   defp membership_state(ctx) do
@@ -1324,16 +1430,15 @@ defmodule MonolithWeb.ConnectionsLiveTest do
     |> post(path, URI.encode_query(Map.put(params, "_csrf_token", csrf)))
   end
 
-  defp reconnect_generation(account) do
-    Mail.save_connection!(
-      %{
-        id: account.id,
-        subject: account.subject,
-        email: account.email,
-        generation: Ash.UUID.generate()
-      },
-      actor: @owner
-    )
+  defp reconnect_generation(ctx) do
+    {:ok, reconnected} =
+      Monolith.TestGoogleGrant.consent(
+        ctx.workspace.id,
+        ctx.healthy,
+        "refresh:synthetic-replacement"
+      )
+
+    reconnected
   end
 
   defp fake_gemini_vault do
@@ -1370,15 +1475,14 @@ defmodule MonolithWeb.ConnectionsLiveTest do
   end
 
   defp account(name) do
-    Mail.save_connection!(
-      %{
-        id: Ash.UUID.generate(),
+    account =
+      Monolith.TestGoogleGrant.create!(%{
         subject: "synthetic-#{name}",
-        email: "#{name}@example.test",
-        generation: Ash.UUID.generate()
-      },
-      actor: @owner
-    )
+        email: "#{name}@example.test"
+      })
+
+    FakeIO.seed(account.credential_slot)
+    account
   end
 
   defp status(connection, fields) do

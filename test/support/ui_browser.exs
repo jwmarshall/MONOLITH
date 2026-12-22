@@ -3,6 +3,8 @@ if Mix.env() != :test, do: Mix.raise("UI regressions require MIX_ENV=test")
 
 review = System.get_env("MONOLITH_UI_REVIEW")
 unless review in [nil, "full", "setup"], do: Mix.raise("MONOLITH_UI_REVIEW must be full or setup")
+suite = System.get_env("MONOLITH_UI_SUITE", "all")
+unless suite in ["all", "mail"], do: Mix.raise("MONOLITH_UI_SUITE must be all or mail")
 
 browser =
   System.get_env("MONOLITH_BROWSER") || System.find_executable("chromium") ||
@@ -22,21 +24,27 @@ if review do
   System.trap_signal(:sigterm, :monolith_ui_review, fn -> send(review_owner, :stop_ui_review) end)
 end
 
-# No test may fall through to a real provider or credential operation. These are
-# synthetic read-only responses; the normal test-build guards also remain.
+# Installed before starting the disposable application, including both Oban lanes.
+Code.require_file("browser_mailbox.exs", __DIR__)
+
 defmodule Monolith.UIFixture do
   @moduledoc false
   @behaviour Monolith.Calendar.Provider
 
   alias Monolith.TestSupport.PNG
 
-  def get("00000000-0000-4000-8000-000000000005"), do: {:error, :locked}
-  def get(_id), do: {:ok, "synthetic-refresh"}
-  def put(_id, _token), do: :ok
-  def delete(_id), do: :ok
+  defdelegate get(slot), to: Monolith.BrowserMailbox
+  defdelegate put(slot, token), to: Monolith.BrowserMailbox
+  defdelegate delete(slot), to: Monolith.BrowserMailbox
   @spec refresh(binary()) :: {:ok, Monolith.Google.OAuthProvider.tokens()}
   def refresh("synthetic-refresh"),
     do: {:ok, %{access_token: "synthetic-access", expires_in: 3600}}
+
+  def refresh("synthetic-refresh:" <> account) when account in ["writer", "3", "4", "5"],
+    do: {:ok, %{access_token: "synthetic-access:" <> account, expires_in: 3600}}
+
+  def inbox_unread("synthetic-access"), do: {:ok, %{total: 7, recent: 3}}
+  def inbox_unread("synthetic-access:" <> _), do: {:ok, %{total: 0, recent: 0}}
 
   def revoke(_token), do: :ok
 
@@ -123,16 +131,20 @@ defmodule Monolith.UIFixture do
           from: "sender@example.test",
           snippet: "Read-only browser fixture",
           date: "Today",
-          unread: false
+          unread: false,
+          importance: "mixed"
         }
       end
 
     {:ok, %{threads: threads, next_page_token: nil}}
   end
 
+  def inbox("synthetic-access:writer", _page), do: Monolith.BrowserMailbox.inbox()
+  def inbox("synthetic-access:" <> _, _page), do: {:ok, %{threads: [], next_page_token: nil}}
+
   @spec search(binary(), binary(), Monolith.Mail.Provider.page_token()) ::
           {:ok, Monolith.Mail.Provider.page()}
-  def search("synthetic-access", _query, _page), do: inbox("synthetic-access", nil)
+  def search(token, _query, page), do: inbox(token, page)
 
   @spec thread(binary(), binary()) :: {:ok, Monolith.Mail.Provider.thread()}
   def thread("synthetic-access", id) do
@@ -166,6 +178,9 @@ defmodule Monolith.UIFixture do
           date:
             "Sat, 15 Mar 2025 #{String.pad_leading(to_string(number + 8), 2, "0")}:30:00 +0000",
           text: if(number == 3, do: latest_text, else: "Synthetic earlier message #{number}."),
+          draft: false,
+          starred: number == 1,
+          important: number == 2,
           attachments:
             if(number == 3,
               do: [
@@ -181,8 +196,10 @@ defmodule Monolith.UIFixture do
         }
       end
 
-    {:ok, %{id: id, messages: messages}}
+    {:ok, %{id: id, messages: messages, importance: "mixed"}}
   end
+
+  def thread("synthetic-access:writer", id), do: Monolith.BrowserMailbox.thread(id)
 
   defp scene_row(y, number, palette) do
     row = for x <- 0..479, into: <<>>, do: scene_pixel(x, y, number, palette)
@@ -224,6 +241,10 @@ try do
     Keyword.merge(repo, database: Path.join(root, "test.db"), pool: DBConnection.ConnectionPool)
   )
 
+  {:ok, _} = Monolith.BrowserMailbox.start_link()
+  Application.put_env(:monolith, :gmail_writes_enabled, true)
+  Application.put_env(:monolith, :mail_write_provider, Monolith.BrowserMailbox)
+  Application.put_env(:monolith, :browser_autosave_barrier, root)
   Application.put_env(:monolith, :gmail_provider, Monolith.UIFixture)
   Application.put_env(:monolith, :gmail_vault, Monolith.UIFixture)
   Application.put_env(:monolith, :calendar_provider, Monolith.UIFixture)
@@ -249,7 +270,7 @@ try do
     Oban,
     Keyword.merge(oban,
       testing: :disabled,
-      queues: [gemini: 1, gmail: 1, calendar: 1, diagnostics: 1, github: 1],
+      queues: [gemini: 1, gmail: 1, gmail_media: 1, calendar: 1, diagnostics: 1, github: 1],
       plugins: []
     )
   )
@@ -306,8 +327,8 @@ try do
 
   Monolith.Owner.configure!("synthetic browser owner password", actor: %{role: :owner_setup})
 
-  if is_nil(review) do
-    # Empty-installation regressions run only in automated mode.
+  if is_nil(review) and suite == "all" do
+    # The release gate includes the empty-installation and broad UI regressions.
     {_output, default_status} =
       System.cmd(
         "node",
@@ -332,10 +353,11 @@ try do
   :ok = Monolith.TestSupport.GeminiVault.put(nil, "synthetic-browser-gemini-key")
   owner = %{role: :local_owner}
 
-  :ok =
-    Monolith.Integrations.Google.ClientCredentials.save(
+  {:ok, true} =
+    Monolith.Google.save_client_credentials(
       "synthetic-browser-google-client",
-      "synthetic-browser-google-secret"
+      "synthetic-browser-google-secret",
+      actor: owner
     )
 
   # Publish only synthetic encoded fixtures through the real validated route.
@@ -373,16 +395,12 @@ try do
   for number <- 2..20,
       do: Monolith.Workspaces.create_workspace!("Synthetic space #{number}", actor: owner)
 
-  account =
-    Monolith.Mail.save_connection!(
-      %{
-        id: Ecto.UUID.generate(),
-        subject: "synthetic-browser-account",
-        email: "browser@example.test",
-        generation: Ecto.UUID.generate(),
-        calendar_enabled: true
-      },
-      actor: owner
+  {:ok, account} =
+    Monolith.TestGoogleGrant.accept(
+      workspace.id,
+      %{subject: "synthetic-browser-account", email: "browser@example.test"},
+      "synthetic-refresh",
+      :calendar
     )
 
   Monolith.Mail.update_account!(
@@ -397,22 +415,20 @@ try do
     actor: owner
   )
 
-  for space <- [workspace, shared_workspace] do
-    Monolith.Mail.attach_account!(%{workspace_id: space.id, account_id: account.id},
-      actor: owner
-    )
-  end
+  Monolith.Mail.attach_account!(%{workspace_id: shared_workspace.id, account_id: account.id},
+    actor: owner
+  )
 
-  unattached =
-    Monolith.Mail.save_connection!(
-      %{
-        id: Ecto.UUID.generate(),
-        subject: "synthetic-unattached-browser-account",
-        email: "unattached@example.test",
-        generation: Ecto.UUID.generate()
-      },
-      actor: owner
+  {:ok, unattached} =
+    Monolith.TestGoogleGrant.accept(
+      workspace.id,
+      %{subject: "synthetic-unattached-browser-account", email: "unattached@example.test"},
+      "synthetic-refresh:writer",
+      :write
     )
+
+  membership = Monolith.Mail.find_membership!(workspace.id, unattached.id, actor: owner)
+  true = Monolith.Mail.unlink!(workspace.id, unattached.id, membership.id, actor: owner)
 
   Monolith.Mail.update_account!(
     unattached,
@@ -439,20 +455,24 @@ try do
 
   # Exercise real Connections density with five independent synthetic accounts.
   for number <- 3..5 do
-    Monolith.Mail.save_connection!(
-      %{
-        id:
-          if(number == 5, do: "00000000-0000-4000-8000-000000000005", else: Ecto.UUID.generate()),
-        subject: "synthetic-extra-browser-account-#{number}",
-        email:
-          if(number == 4,
-            do: "longer.address@example.test",
-            else: "secondary-#{number}@example.test"
-          ),
-        generation: Ecto.UUID.generate()
-      },
-      actor: owner
-    )
+    {:ok, extra} =
+      Monolith.TestGoogleGrant.accept(
+        workspace.id,
+        %{
+          subject: "synthetic-extra-browser-account-#{number}",
+          email:
+            if(number == 4,
+              do: "longer.address@example.test",
+              else: "secondary-#{number}@example.test"
+            )
+        },
+        "synthetic-refresh:#{number}",
+        :gmail
+      )
+
+    membership = Monolith.Mail.find_membership!(workspace.id, extra.id, actor: owner)
+    true = Monolith.Mail.unlink!(workspace.id, extra.id, membership.id, actor: owner)
+    if number == 5, do: Monolith.BrowserMailbox.lock_slot!(extra.credential_slot)
   end
 
   {:ok, _} = Monolith.TestGitHub.start_link()
@@ -549,23 +569,35 @@ try do
     end
   end
 
-  {_output, status} =
-    System.cmd(
-      "node",
-      [
-        "test/browser/ui_contract.mjs",
-        browser,
-        root,
-        "http://localhost:#{port}",
-        workspace.id,
-        account.id,
-        unattached.id
-      ],
-      into: IO.stream(:stdio, :line),
-      env: [{"MONOLITH_STAGE_ENABLED", "false"}]
-    )
+  modes =
+    if suite == "mail",
+      do: ["mail-create", "mail-resume"],
+      else: ["full", "mail-create", "mail-resume"]
 
-  if status != 0, do: Mix.raise("Browser UI contract regressions failed")
+  for mode <- modes do
+    if mode == "mail-resume", do: Monolith.BrowserMailbox.edit_in_synthetic_gmail!()
+
+    {_output, status} =
+      System.cmd(
+        "node",
+        [
+          "test/browser/ui_contract.mjs",
+          browser,
+          root,
+          origin,
+          workspace.id,
+          account.id,
+          unattached.id,
+          mode
+        ],
+        into: IO.stream(:stdio, :line),
+        env: [{"MONOLITH_STAGE_ENABLED", "false"}]
+      )
+
+    if status != 0, do: Mix.raise("Browser UI contract regressions failed in #{mode}")
+  end
+
+  Monolith.BrowserMailbox.assert_delivery!()
 catch
   :ui_review_finished -> :ok
 after

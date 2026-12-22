@@ -19,6 +19,7 @@ defmodule Monolith.Integrations.Google.Message do
          from: fields.from,
          date: fields.date,
          snippet: text_field(thread["snippet"] || last["snippet"] || "", 8192),
+         importance: importance(Enum.map(messages, &flags/1)),
          unread: Enum.any?(messages, &("UNREAD" in Map.get(&1, "labelIds", [])))
        }}
     else
@@ -37,14 +38,21 @@ defmodule Monolith.Integrations.Google.Message do
            {:ok, text} <- body(payload),
            {:ok, attachments} <- attachments(payload) do
         {:cont,
-         {:ok, [Map.merge(fields, %{id: message_id, text: text, attachments: attachments}) | acc]}}
+         {:ok,
+          [
+            Map.merge(
+              fields,
+              Map.merge(flags(message), %{id: message_id, text: text, attachments: attachments})
+            )
+            | acc
+          ]}}
       else
         {:error, reason} -> {:halt, {:error, reason}}
         _ -> {:halt, {:error, :invalid_response}}
       end
     end)
     |> case do
-      {:ok, rows} -> {:ok, %{id: id, messages: Enum.reverse(rows)}}
+      {:ok, rows} -> {:ok, %{id: id, importance: importance(rows), messages: Enum.reverse(rows)}}
       error -> error
     end
   end
@@ -79,6 +87,28 @@ defmodule Monolith.Integrations.Google.Message do
   defp valid_labels?(message) do
     labels = Map.get(message, "labelIds", [])
     is_list(labels) and length(labels) <= 100 and Enum.all?(labels, &is_binary/1)
+  end
+
+  defp flags(%{"labelIds" => labels} = message) when is_list(labels) do
+    if valid_labels?(message) do
+      %{starred: "STARRED" in labels, draft: "DRAFT" in labels, important: "IMPORTANT" in labels}
+    else
+      flags(%{})
+    end
+  end
+
+  defp flags(_), do: %{starred: nil, draft: nil, important: nil}
+
+  defp importance(rows) do
+    states = for row <- rows, row.draft != true, into: MapSet.new(), do: row.important
+
+    cond do
+      true in states and false in states -> "mixed"
+      nil in states -> "unknown"
+      true in states -> "all"
+      false in states -> "none"
+      true -> "not_applicable"
+    end
   end
 
   defp attachments(payload) do

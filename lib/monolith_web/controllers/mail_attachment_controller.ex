@@ -20,11 +20,14 @@ defmodule MonolithWeb.MailAttachmentController do
            thread_id,
            message_id,
            attachment_id,
-           actor: %{role: :local_owner}
+           %{workspace_id: conn.params["workspace"], membership_id: conn.params["membership"]},
+           actor: conn.assigns.current_actor
          ) do
-      {:ok, %{bytes: bytes, filename: filename, mime_type: mime_type, size: size}}
+      {:ok, %{scope: scope, bytes: bytes, filename: filename, mime_type: mime_type, size: size}}
       when is_binary(bytes) and byte_size(bytes) <= @max_attachment and size == byte_size(bytes) ->
-        respond(conn, bytes, filename, mime_type, conn.params["download"] == "1")
+        if Monolith.Mail.attachment_current?(scope, conn.assigns.current_actor),
+          do: respond(conn, bytes, filename, mime_type, conn.params["download"] == "1"),
+          else: unavailable(conn)
 
       _ ->
         unavailable(conn)

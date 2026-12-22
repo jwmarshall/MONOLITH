@@ -23,10 +23,20 @@ defmodule Monolith.Mail.CacheEntry do
     end
 
     create :store do
-      accept [:account_id, :key, :payload, :bytes, :expires_at, :fetched_at, :generation]
+      accept [
+        :account_id,
+        :key,
+        :payload,
+        :bytes,
+        :expires_at,
+        :fetched_at,
+        :generation,
+        :mailbox_revision
+      ]
+
       upsert? true
       upsert_identity :account_key
-      upsert_fields [:payload, :bytes, :expires_at, :fetched_at, :generation]
+      upsert_fields [:payload, :bytes, :expires_at, :fetched_at, :generation, :mailbox_revision]
     end
 
     destroy :evict
@@ -45,6 +55,7 @@ defmodule Monolith.Mail.CacheEntry do
     attribute :payload, :map, allow_nil?: false, sensitive?: true
     attribute :bytes, :integer, allow_nil?: false
     attribute :generation, :uuid, allow_nil?: false
+    attribute :mailbox_revision, :integer, allow_nil?: false, default: 0
     attribute :expires_at, :utc_datetime_usec, allow_nil?: false
     attribute :fetched_at, :utc_datetime_usec, allow_nil?: false
   end

@@ -4,10 +4,10 @@ defmodule Monolith.CalendarBoundariesTest do
   alias Ash.Resource.Info
   alias Monolith.Calendar
   alias Monolith.Calendar.State
-  alias Monolith.Google.Access
   alias Monolith.Mail
   alias Monolith.Onboarding
   alias Monolith.Onboarding.CalendarSetup
+  alias Monolith.TestGoogleGrant
 
   @owner %{role: :local_owner}
 
@@ -74,7 +74,7 @@ defmodule Monolith.CalendarBoundariesTest do
     {:ok, progress} = Onboarding.save_workspace("Calendar boundaries", actor: @owner)
 
     {:ok, account} =
-      Access.accept(
+      TestGoogleGrant.accept(
         progress.workspace_id,
         %{subject: "boundary-owner", email: "boundary@example.invalid"},
         "boundary-refresh",
@@ -278,26 +278,35 @@ defmodule Monolith.CalendarBoundariesTest do
     assert snapshot(c).stale
   end
 
-  test "revoking Calendar between catalog and event requests fences every remaining provider call",
+  test "revoking Calendar during a catalog read joins the reader and prevents event requests",
        c do
-    prior = populate(c)
+    populate(c)
+    selected = state(c.account).selected_ids
     before = Monolith.TestMail.calls()
 
-    configure(:boundary_catalog, fn ->
-      Access.serial(c.account.id, fn ->
-        Mail.update_account!(
-          c.account,
-          %{expected_generation: c.account.generation, calendar_enabled: false},
-          actor: @owner
-        )
-      end)
+    owner = self()
 
-      {:ok, %{calendars: [%{id: "primary", name: "Primary", selected: true}], truncated: false}}
+    configure(:boundary_catalog, fn ->
+      send(owner, {:reading_catalog, self()})
+
+      receive do
+        :finish -> {:ok, %{calendars: [], truncated: false}}
+      end
     end)
 
-    assert %{skipped: true} = poll(c)
+    task = Task.async(fn -> poll(c) end)
+    assert_receive {:reading_catalog, reader}, 2_000
+    monitor = Process.monitor(reader)
+    assert {:ok, replacement} = TestGoogleGrant.consent(c.workspace_id, c.account, "gmail-only")
+    refute replacement.calendar_enabled
+    assert_receive {:DOWN, ^monitor, :process, ^reader, _}
+
+    assert %{skipped: true} = Task.await(task)
     refute Enum.any?(calls_since(before), &match?({:boundary_events, _, _}, &1))
-    assert state(c.account).events == prior.events
+
+    assert %{selected_ids: ^selected, calendars: [], events: [], catalog_at: nil, fetched_at: nil} =
+             state(replacement)
+
     refute snapshot(c).enabled
     assert snapshot(c).events == []
     assert {:error, _} = prepare(c)
@@ -319,25 +328,39 @@ defmodule Monolith.CalendarBoundariesTest do
              )
 
     before = Monolith.TestMail.calls()
+    owner = self()
 
     configure(:boundary_events, %{
       "primary" => fn ->
-        {:ok, replacement} =
-          Access.accept(
-            c.workspace_id,
-            %{subject: c.account.subject, email: c.account.email},
-            "rotated-boundary-refresh",
-            :calendar
-          )
+        send(owner, {:reading_primary, self()})
 
-        assert replacement.generation != c.account.generation
-        {:ok, %{events: [], truncated: false}}
+        receive do
+          :finish -> {:ok, %{events: [], truncated: false}}
+        end
       end
     })
 
-    assert %{skipped: true} = poll(c)
-    refute {:boundary_events, "access:boundary-refresh", "shared"} in calls_since(before)
-    assert state(c.account) == nil
+    task = Task.async(fn -> poll(c) end)
+    assert_receive {:reading_primary, reader}, 2_000
+    monitor = Process.monitor(reader)
+
+    assert {:ok, replacement} =
+             TestGoogleGrant.consent(
+               c.workspace_id,
+               c.account,
+               "rotated-boundary-refresh",
+               :calendar
+             )
+
+    refute replacement.generation == c.account.generation
+    assert_receive {:DOWN, ^monitor, :process, ^reader, _}
+    assert %{skipped: true} = Task.await(task)
+    refute Enum.any?(calls_since(before), &match?({:boundary_events, _, "shared"}, &1))
+    rebound = state(replacement)
+    assert rebound.generation == replacement.generation
+    assert rebound.events == []
+    assert rebound.explicit_selection
+    assert Enum.sort(rebound.selected_ids) == ["primary", "shared"]
     assert snapshot(c).events == []
 
     assert {:ok, %{catalog_at: nil, calendars: [], selected_ids: []}} =
@@ -349,7 +372,7 @@ defmodule Monolith.CalendarBoundariesTest do
     populate(c)
 
     {:ok, other} =
-      Access.accept(
+      TestGoogleGrant.accept(
         c.workspace_id,
         %{subject: "independent-calendar", email: "independent@example.invalid"},
         "independent-refresh",
@@ -364,23 +387,26 @@ defmodule Monolith.CalendarBoundariesTest do
 
     assert %{error: nil} = poll(other_context)
     other_prior = state(other)
-    old_revision = state(c.account).revision
+    prior = state(c.account)
 
-    {:ok, replacement} =
-      Access.accept(
-        c.workspace_id,
-        %{subject: c.account.subject, email: c.account.email},
-        "gmail-only-refresh",
-        :gmail
-      )
+    {:ok, replacement} = TestGoogleGrant.consent(c.workspace_id, c.account, "gmail-only-refresh")
 
     before = Monolith.TestMail.calls()
     refute replacement.calendar_enabled
-    assert state(c.account) == nil
+    rebound = state(replacement)
+    assert rebound.generation == replacement.generation
+    assert rebound.revision != prior.revision
+
+    assert rebound.selected_ids == prior.selected_ids and
+             rebound.explicit_selection == prior.explicit_selection
+
+    assert rebound.calendars == [] and rebound.events == []
     assert state(other).events == other_prior.events
     assert state(other).generation == other_prior.generation
     assert [%{calendar_id: "primary"}] = snapshot(other_context).events
-    assert Calendar.poll!(c.account.id, c.account.generation, old_revision, actor: @owner).skipped
+
+    assert Calendar.poll!(c.account.id, c.account.generation, prior.revision, actor: @owner).skipped
+
     assert {:error, _} = prepare(c)
     assert Monolith.TestMail.calls() == before
 

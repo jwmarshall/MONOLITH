@@ -1,8 +1,9 @@
 defmodule Monolith.Mail.OAuth do
   @moduledoc "Bounded protected OAuth secrets; jobs own execution, this process only admits/claims/fences."
   use GenServer
+  alias Monolith.Google.{Access, Credentials, Scopes}
   alias Monolith.Mail.{Account, ConnectionDiagnostics, OAuthExchange}
-  alias Monolith.Security.{Secret, Vault}
+  alias Monolith.Security.Secret
   @ttl 600_000
   @owner %{role: :local_owner}
 
@@ -30,30 +31,78 @@ defmodule Monolith.Mail.OAuth do
         generation \\ nil,
         origin \\ :connections
       ) do
-    if capability in [:gmail, :calendar] and origin in [:connections, :onboarding] and
-         (capability == :gmail or
-            (is_binary(expected) and expected != "" and is_binary(generation) and generation != "")) do
-      with {:ok, snapshot} <- connection_snapshot(expected) do
-        call(
-          {:begin, workspace, digest(session), expected, capability, generation, origin, snapshot}
-        )
-      end
-    else
-      {:error, :invalid_request}
-    end
+    with {:ok, state, verifier, _} <-
+           start(workspace, session, expected, capability, generation, origin, nil, nil),
+         do: {:ok, state, verifier}
   end
 
-  def authorization_url(workspace, session, expected, capability, generation, origin) do
-    with {:ok, state, verifier} <-
-           begin(workspace, session, expected, capability, generation, origin) do
-      Monolith.Google.Access.provider().authorization_url(%{
+  def authorization_url(
+        workspace,
+        session,
+        expected,
+        capability,
+        generation,
+        origin,
+        membership,
+        reader
+      ) do
+    with {:ok, state, verifier, requested} <-
+           start(workspace, session, expected, capability, generation, origin, membership, reader) do
+      Access.provider().authorization_url(%{
         state: state,
         verifier: verifier,
         redirect_uri: callback_url(),
-        capability: capability
+        capability: capability,
+        requested: requested
       })
     end
   end
+
+  defp start(workspace, session, expected, capability, generation, origin, membership, reader) do
+    expected = if expected == "", do: nil, else: expected
+
+    with true <- capability in [:gmail, :calendar, :write],
+         {:ok, account} <- target(expected, generation, capability),
+         {:ok, epoch} <- Credentials.active_epoch(),
+         meta = %{
+           membership_id: membership,
+           thread_id: reader && reader.thread_id,
+           result_ref: reader && reader.result_ref,
+           client_epoch: epoch,
+           requested: Scopes.request(capability, account)
+         },
+         true <-
+           Access.authorized?(
+             Map.merge(meta, %{
+               account_id: expected,
+               generation: generation,
+               workspace_id: workspace,
+               capability: capability,
+               origin: origin
+             }),
+             :oauth
+           ),
+         {:ok, snapshot} <- connection_snapshot(expected) do
+      call(
+        {:begin, workspace, digest(session), expected, capability, generation, origin, snapshot,
+         meta}
+      )
+    else
+      false -> {:error, :invalid_request}
+      error -> error
+    end
+  end
+
+  defp target(nil, nil, :gmail), do: {:ok, nil}
+
+  defp target(id, generation, _) when is_binary(id) and is_binary(generation) do
+    case Monolith.Mail.get_account(id, actor: @owner) do
+      {:ok, %{generation: ^generation}} = current -> current
+      _ -> {:error, :wrong_account}
+    end
+  end
+
+  defp target(_, _, _), do: {:error, :invalid_request}
 
   def cancel(state, session), do: call({:cancel, digest(state), digest(session)})
 
@@ -85,7 +134,30 @@ defmodule Monolith.Mail.OAuth do
   end
 
   def result(id), do: call({:result, id})
-  def commit(id, fun), do: call({:commit, id, %Secret{value: fun}})
+
+  def exchanging?(attempt),
+    do: call({:authorized, attempt.id, proof_binding(attempt), :check}) == :ok
+
+  def authorize_publication(attempt),
+    do: call({:authorized, attempt.id, proof_binding(attempt), :consume})
+
+  defp proof_binding(attempt),
+    do:
+      Map.take(attempt, [
+        :session_digest,
+        :expected_account_id,
+        :workspace_id,
+        :membership_id,
+        :client_epoch,
+        :expected_generation,
+        :requested,
+        :origin,
+        :capability,
+        :connection_snapshot,
+        :callback_url,
+        :result_ref,
+        :thread_id
+      ])
 
   def execute(id) do
     result =
@@ -133,7 +205,7 @@ defmodule Monolith.Mail.OAuth do
   end
 
   def handle_call(
-        {:begin, workspace, session, expected, capability, generation, origin, snapshot},
+        {:begin, workspace, session, expected, capability, generation, origin, snapshot, meta},
         _,
         attempts
       ) do
@@ -160,7 +232,8 @@ defmodule Monolith.Mail.OAuth do
         expires: now() + @ttl
       }
 
-      {:reply, {:ok, state, verifier}, Map.put(attempts, digest(state), attempt)}
+      {:reply, {:ok, state, verifier, meta.requested},
+       Map.put(attempts, digest(state), Map.merge(attempt, meta))}
     end
   end
 
@@ -226,12 +299,10 @@ defmodule Monolith.Mail.OAuth do
     end
   end
 
-  def handle_call({:commit, id, %Secret{value: fun}}, _, attempts) do
+  def handle_call({:authorized, id, proof, mode}, _, attempts) do
     case find(attempts, id) do
       {key, %{status: :exchanging} = attempt} ->
-        result = if current?(attempt), do: Vault.with_access(fun), else: {:error, :reconnect}
-        status = if match?({:ok, _}, result), do: :connected, else: :failed
-        {:reply, result, Map.put(attempts, key, Map.put(attempt, :status, status))}
+        authorize(attempt, proof, mode, attempts, key)
 
       _ ->
         {:reply, {:error, :expired}, attempts}
@@ -282,6 +353,18 @@ defmodule Monolith.Mail.OAuth do
   @impl true
   def format_status(_), do: %{state: :redacted, message: :redacted, reason: :redacted}
 
+  defp authorize(attempt, proof, mode, attempts, key) do
+    if current?(attempt) and proof_binding(attempt) == proof do
+      next = if mode == :consume, do: Map.put(attempt, :status, :connected), else: attempt
+      {:reply, :ok, Map.put(attempts, key, next)}
+    else
+      {:reply, {:error, :reconnect}, Map.delete(attempts, key)}
+    end
+  end
+
+  defp safe_result({:ok, %{published_generation: generation}}, %{capability: :write} = attempt),
+    do: {:ok, Map.put(public(attempt), :published_generation, generation)}
+
   defp safe_result({:ok, _}, attempt), do: {:ok, public(attempt)}
   defp safe_result({:error, failure, _}, attempt), do: {:error, failure, public(attempt)}
   defp safe_result({:error, failure}, attempt), do: {:error, failure, public(attempt)}
@@ -291,6 +374,9 @@ defmodule Monolith.Mail.OAuth do
     do:
       Map.take(attempt, [
         :workspace_id,
+        :membership_id,
+        :result_ref,
+        :thread_id,
         :capability,
         :origin,
         :expected_account_id,

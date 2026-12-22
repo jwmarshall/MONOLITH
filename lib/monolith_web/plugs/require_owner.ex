@@ -14,11 +14,11 @@ defmodule MonolithWeb.Plugs.RequireOwner do
 
     token = get_session(conn, :owner_session_token)
 
-    with {:ok, _session} <- Owner.verify_session(token),
+    with {:ok, %{digest: digest}} <- Owner.verify_session(token),
          {:ok, lease} <- Vault.track(),
          :ok <- OwnerRequest.retain(lease) do
       conn
-      |> assign(:current_actor, %{role: :local_owner})
+      |> assign(:current_actor, %{role: :local_owner, session_digest: digest})
       |> register_before_send(&recheck(&1, token))
     else
       _ ->

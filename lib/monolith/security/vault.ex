@@ -2,10 +2,12 @@ defmodule Monolith.Security.Vault do
   @moduledoc "Password-gated lifetime of the dedicated keychain, private database and background work."
   use GenServer
 
+  alias Monolith.Google.DispatchGate
   alias Monolith.Owner.Actions
   alias Monolith.Security.{Database, Keychain, LeaseGuard, ProtectedSupervisor, Secret}
 
   @admission {__MODULE__, :admission}
+  @dispatch {__MODULE__, :dispatch}
   @startup {__MODULE__, :startup}
   @lifetime 12 * 60 * 60 * 1000
 
@@ -18,9 +20,19 @@ defmodule Monolith.Security.Vault do
   if Mix.env() == :test do
     def enabled?, do: Database.managed?()
     def open?, do: not enabled?() or admission() != false
+    def dispatch_epoch, do: if(enabled?(), do: active_dispatch(), else: :unmanaged_test)
   else
     def enabled?, do: true
     def open?, do: admission() != false
+    def dispatch_epoch, do: active_dispatch()
+  end
+
+  defp active_dispatch do
+    epoch = admission()
+
+    if is_reference(epoch) and epoch == :persistent_term.get(@dispatch, false),
+      do: epoch,
+      else: false
   end
 
   def configuration_status do
@@ -121,11 +133,13 @@ defmodule Monolith.Security.Vault do
        %{
          handle: handle,
          guard: guard,
+         gate_ref: nil,
          runtime: nil,
          mode: :locked,
          epoch: nil,
          leases: %{},
          timer: nil,
+         dispatch_pending?: false,
          startup_id: Keyword.get(options, :startup_id)
        }}
     else
@@ -199,16 +213,30 @@ defmodule Monolith.Security.Vault do
   end
 
   @impl true
+  def handle_info({:DOWN, ref, :process, _, _}, %{gate_ref: ref} = state)
+      when is_reference(ref) do
+    {_result, state} = close(%{state | gate_ref: nil}, nil)
+    {:noreply, state}
+  end
+
   def handle_info({:DOWN, ref, :process, _, _}, state) do
     state = %{state | leases: Map.delete(state.leases, ref)}
 
-    if state.mode == :locked and map_size(state.leases) == 0 and state.runtime do
+    if state.mode == :locked and map_size(state.leases) == 0 and not is_nil(state.runtime) and
+         not state.dispatch_pending? do
       {_result, state} = finish_close(state)
       {:noreply, state}
     else
       {:noreply, state}
     end
   end
+
+  def handle_info(:retry_close, %{mode: :locked, dispatch_pending?: true} = state) do
+    {_result, state} = close(state, nil)
+    {:noreply, state}
+  end
+
+  def handle_info(:retry_close, state), do: {:noreply, state}
 
   def handle_info({:ready, epoch, startup?}, %{epoch: epoch, mode: :open} = state) do
     case ProtectedSupervisor.resume(state.runtime, startup?) do
@@ -256,6 +284,9 @@ defmodule Monolith.Security.Vault do
 
   @impl true
   def format_status(_), do: %{state: :redacted, message: :redacted, reason: :redacted}
+
+  defp open(_password, _authenticate, _options, %{dispatch_pending?: true} = state),
+    do: {{:error, :lock_pending}, state}
 
   defp open(_password, _authenticate, _options, %{leases: leases} = state)
        when map_size(leases) > 0 and state.mode == :locked,
@@ -333,8 +364,25 @@ defmodule Monolith.Security.Vault do
     with :ok <- result do
       epoch = state.epoch || make_ref()
       :persistent_term.put(@admission, epoch)
-      if not maintenance?, do: send(self(), {:ready, epoch, startup?})
-      {:ok, %{state | mode: if(maintenance?, do: :maintenance, else: :open), epoch: epoch}}
+
+      if maintenance? do
+        {:ok, %{state | mode: :maintenance, epoch: epoch}}
+      else
+        open_dispatch(state, epoch, startup?)
+      end
+    end
+  end
+
+  defp open_dispatch(state, epoch, startup?) do
+    :persistent_term.put(@dispatch, epoch)
+
+    case DispatchGate.open(epoch) do
+      {:ok, gate} ->
+        send(self(), {:ready, epoch, startup?})
+        {:ok, %{state | mode: :open, epoch: epoch, gate_ref: Process.monitor(gate)}}
+
+      error ->
+        error
     end
   end
 
@@ -342,6 +390,7 @@ defmodule Monolith.Security.Vault do
   defp rollback(original, _), do: original
 
   defp reset_failed_open(%{mode: :locked} = state) do
+    close_admission()
     stop_runtime(state.runtime)
     keychain().lock()
     %{state | runtime: nil}
@@ -354,11 +403,35 @@ defmodule Monolith.Security.Vault do
 
   defp close(state, caller) do
     close_admission()
+    if state.gate_ref, do: Process.demonitor(state.gate_ref, [:flush])
     cancel_timer(state.timer)
-    remaining = drain(state.leases, caller, state.guard, 5_000)
-    state = %{state | mode: :locked, epoch: nil, leases: remaining, timer: nil}
+    deadline = System.monotonic_time(:millisecond) + 5_000
 
-    if map_size(remaining) == 0,
+    {leases, pending?} =
+      case DispatchGate.seal_vault() do
+        {:ok, owners} ->
+          # Also join registered owners not yet scheduled to acquire their Vault lease.
+          {Enum.reduce(owners, state.leases, &Map.put(&2, Process.monitor(&1), &1)), false}
+
+        _ ->
+          Process.send_after(self(), :retry_close, 100)
+          {state.leases, true}
+      end
+
+    remaining =
+      drain(leases, caller, state.guard, max(deadline - System.monotonic_time(:millisecond), 0))
+
+    state = %{
+      state
+      | mode: :locked,
+        epoch: nil,
+        gate_ref: nil,
+        leases: remaining,
+        timer: nil,
+        dispatch_pending?: pending?
+    }
+
+    if map_size(remaining) == 0 and not pending?,
       do: finish_close(state),
       else: {{:error, :lock_pending}, state}
   end

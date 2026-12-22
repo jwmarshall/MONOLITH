@@ -28,10 +28,10 @@ defmodule Monolith.MailCacheLimitsTest do
   use Monolith.DataCase, async: false
   use Oban.Testing, repo: Monolith.Repo, engine: Oban.Engines.Lite
 
-  alias Monolith.Google.Access
   alias Monolith.Mail
   alias Monolith.Mail.CacheEntry
   alias Monolith.MailCacheLimitsTest.Provider
+  alias Monolith.TestGoogleGrant
 
   @owner %{role: :local_owner}
   @entry_limit 5 * 1024 * 1024
@@ -59,7 +59,7 @@ defmodule Monolith.MailCacheLimitsTest do
     accounts =
       for subject <- ["cache-a", "cache-b"] do
         {:ok, account} =
-          Access.accept(
+          TestGoogleGrant.accept(
             workspace.id,
             %{subject: subject, email: "#{subject}@example.invalid"},
             "synthetic-#{subject}"

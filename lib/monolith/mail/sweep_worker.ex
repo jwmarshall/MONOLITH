@@ -1,7 +1,8 @@
 defmodule Monolith.Mail.SweepWorker do
   @moduledoc "Minute tick discovers overdue connections after restart or sleep; no full mailbox sync."
   use Oban.Worker, queue: :gmail, max_attempts: 3, unique: [period: 50]
-  alias Monolith.Mail.{Operations, PollWorker, Reads}
+  alias Monolith.{Caching, Google, Mail}
+  alias Monolith.Mail.{Operations, PollWorker, Reads, WriteRecovery}
   alias Monolith.Security.Vault
 
   @impl true
@@ -10,10 +11,12 @@ defmodule Monolith.Mail.SweepWorker do
   end
 
   defp sweep do
-    policy = Monolith.Caching.policy!(:gmail)
+    Google.reconcile_grants()
+    WriteRecovery.sweep()
+    policy = Caching.policy!(:gmail)
 
     # Internal coordinator has no credentials and emits jobs containing only IDs.
-    Monolith.Mail.list_accounts!(actor: %{role: :local_owner})
+    Mail.list_accounts!(actor: %{role: :local_owner})
     |> Enum.each(fn account ->
       actor = %{role: :mail_service, account_id: account.id}
       Operations.prune(account.id, actor, policy)

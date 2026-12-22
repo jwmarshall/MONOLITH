@@ -34,6 +34,10 @@ esac
 project_root=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)
 cd "$project_root"
 
+# A VM crash must not persist private mailbox contents or OAuth credentials.
+export ERL_CRASH_DUMP_SECONDS=0 ERL_CRASH_DUMP=/dev/null
+ulimit -c 0
+
 if command -v brew >/dev/null 2>&1; then
   cipher_prefix=$(brew --prefix sqlcipher)
   export PKG_CONFIG_PATH="$cipher_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"

@@ -2,7 +2,7 @@ defmodule MonolithWeb.GeminiConnectionLiveTest do
   use MonolithWeb.ConnCase, async: false
   import Phoenix.LiveViewTest
   import Monolith.TestSupport.BackgroundWork, only: [complete: 1]
-  alias Monolith.Integrations.Google.ClientCredentials
+  alias Monolith.Google
   alias Monolith.TestSupport.{GeminiVault, OnboardingKeychain}
   alias MonolithWeb.GeminiComponents
 
@@ -13,10 +13,9 @@ defmodule MonolithWeb.GeminiConnectionLiveTest do
 
     Application.put_env(:monolith, :google_client_keychain, OnboardingKeychain)
 
-    :ok =
-      ClientCredentials.save(
-        "synthetic-subnav-client",
-        "synthetic-subnav-secret"
+    {:ok, true} =
+      Google.save_client_credentials("synthetic-subnav-client", "synthetic-subnav-secret",
+        actor: %{role: :local_owner}
       )
 
     previous = Application.get_env(:monolith, :gemini_vault)

@@ -5,18 +5,25 @@ defmodule MonolithWeb.OnboardingControllerTest do
   alias Ash.Domain.Info, as: DomainInfo
   alias Ash.Resource.Info
   alias Monolith.Calendar.State
-  alias Monolith.Google.Access
+  alias Monolith.Google.Credentials
   alias Monolith.Integrations.Google
-  alias Monolith.Integrations.Google.ClientCredentials
   alias Monolith.{Mail, Onboarding}
   alias Monolith.Mail.WorkspaceAccount
   alias Monolith.Onboarding.CalendarSetup
+  alias Monolith.TestGoogleGrant
   alias Monolith.TestSupport.{OAuthJobs, OnboardingGoogleTransport, OnboardingKeychain}
 
   @owner [actor: %{role: :local_owner}]
   @id "synthetic-onboarding-client"
   @secret "synthetic-onboarding-secret"
   @redirect "http://localhost:4000/oauth/google/callback"
+
+  defmodule FailedInboxProvider do
+    @moduledoc false
+    defdelegate refresh(token), to: Monolith.TestGoogle
+    defdelegate inbox_unread(token), to: Monolith.TestGoogle
+    def inbox(_token, _page), do: {:error, :provider}
+  end
 
   defmodule RecoveryCalendarProvider do
     @behaviour Monolith.Calendar.Provider
@@ -52,7 +59,7 @@ defmodule MonolithWeb.OnboardingControllerTest do
 
     settings = [
       google_client_keychain: OnboardingKeychain,
-      google_client_credentials: ClientCredentials,
+      google_client_credentials: Credentials,
       gmail_provider: Google,
       calendar_provider: Monolith.Integrations.Google.Calendar,
       gmail_vault: Monolith.TestMailVault,
@@ -247,7 +254,7 @@ defmodule MonolithWeb.OnboardingControllerTest do
              refute inspect(get_session(saved)) =~ @secret
              refute inspect(get_session(saved)) =~ @id
              refute saved.resp_body =~ @secret
-             assert {:ok, %{client_id: @id, client_secret: @secret}} = ClientCredentials.read()
+             assert {:ok, %{client_id: @id, client_secret: @secret}} = Credentials.read()
              assert {:ok, %{step: :connect}} = Onboarding.progress(@owner)
            end) == ""
 
@@ -460,7 +467,7 @@ defmodule MonolithWeb.OnboardingControllerTest do
       )
 
     assert redirected_to(stale_callback, 303) ==
-             "/connections/gmail?reason=reconnect&gmail=failed&stage=connection"
+             "/connections/gmail?reason=wrong_account&gmail=failed&stage=account_binding"
 
     assert {:ok,
             %{
@@ -513,15 +520,11 @@ defmodule MonolithWeb.OnboardingControllerTest do
           [{"a", ~U[2020-01-01 00:00:00Z]}, {"b", ~U[2020-01-02 00:00:00Z]}],
           fn {suffix, attached_at} ->
             account =
-              Mail.save_connection!(
-                %{
-                  subject: "calendar-render-#{suffix}",
-                  email: "calendar-render-#{suffix}@example.invalid",
-                  generation: Ash.UUID.generate(),
-                  calendar_enabled: true
-                },
-                @owner
-              )
+              TestGoogleGrant.create!(%{
+                subject: "calendar-render-#{suffix}",
+                email: "calendar-render-#{suffix}@example.invalid",
+                calendar_enabled: true
+              })
 
             membership =
               WorkspaceAccount
@@ -657,7 +660,7 @@ defmodule MonolithWeb.OnboardingControllerTest do
     {:ok, _} = Onboarding.continue(:connect, @owner)
 
     {:ok, account} =
-      Access.accept(
+      TestGoogleGrant.accept(
         workspace.id,
         %{subject: "synthetic-onboarding-subject", email: "synthetic@example.invalid"},
         "synthetic-refresh",
@@ -797,10 +800,10 @@ defmodule MonolithWeb.OnboardingControllerTest do
   test "saved Gmail authorization, failed stale reads and reconnect remain distinct without GET work",
        %{conn: conn, workspace: workspace} do
     submit(conn, %{client_id: @id, client_secret: @secret})
-    Application.put_env(:monolith, :gmail_provider, Monolith.TestGoogle)
+    Application.put_env(:monolith, :gmail_provider, FailedInboxProvider)
 
     {:ok, account} =
-      Access.accept(
+      TestGoogleGrant.accept(
         workspace.id,
         %{subject: "synthetic-onboarding-subject", email: "synthetic@example.invalid"},
         "synthetic-refresh"
@@ -820,8 +823,6 @@ defmodule MonolithWeb.OnboardingControllerTest do
       %{expected_generation: account.generation, last_success_at: observed_at},
       @owner
     )
-
-    Monolith.TestMail.response({:error, :provider})
 
     Mail.poll!(account.id, account.generation,
       actor: %{role: :mail_service, account_id: account.id}
@@ -848,7 +849,7 @@ defmodule MonolithWeb.OnboardingControllerTest do
       actor: %{role: :mail_service, account_id: account.id}
     )
 
-    assert %{status: :reconnect, last_success_at: ^observed_at} =
+    assert %{status: :reconnect, last_success_at: nil} =
              Mail.get_account!(account.id, @owner)
 
     reconnect = recovery_get(conn, "/onboarding/connect", account, workspace)
@@ -1127,7 +1128,7 @@ defmodule MonolithWeb.OnboardingControllerTest do
     submit(conn, %{client_id: @id, client_secret: @secret})
 
     {:ok, account} =
-      Access.accept(
+      TestGoogleGrant.accept(
         workspace.id,
         %{subject: "synthetic-onboarding-subject", email: "synthetic@example.invalid"},
         "synthetic-refresh"
@@ -1191,7 +1192,7 @@ defmodule MonolithWeb.OnboardingControllerTest do
     Application.put_env(:monolith, :calendar_provider, RecoveryCalendarProvider)
 
     {:ok, account} =
-      Access.accept(
+      TestGoogleGrant.accept(
         workspace.id,
         %{subject: "synthetic-onboarding-subject", email: "synthetic@example.invalid"},
         "synthetic-refresh",
@@ -1248,7 +1249,7 @@ defmodule MonolithWeb.OnboardingControllerTest do
         |> Mail.workspace_accounts!(@owner)
         |> Enum.map(&resource_attributes/1)
         |> Enum.sort_by(& &1.id),
-      credential: Monolith.TestMailVault.get(account.id),
+      credential: Monolith.TestMailVault.get(account.credential_slot),
       jobs: Monolith.Repo.all(Oban.Job) |> Enum.sort_by(& &1.id),
       calls: {Monolith.TestMail.calls(), OnboardingKeychain.calls(), OnboardingKeychain.writes()}
     }

@@ -472,11 +472,17 @@ Use the same hierarchy on static setup/unlock pages and authenticated views.
   Search belongs to results, with its query preserved on return.
   Differing subjects remain visible within their messages. Full sender/recipient/raw-date
   metadata has its own disclosure. Preserve quoted history/signatures as escaped text;
-  no automatic trimming, HTML rendering, remote content or mailbox writes. Attachment
+  no automatic trimming, raw HTML, remote content or changes just for opening mail. Attachment
   details stay within the message reader: show safe raster previews, metadata and explicit
   downloads; never render active document types. Fetch bytes only on demand with the 5 MiB
   bound and no persistent attachment cache (see [GMAIL.md](GMAIL.md)). Disclosure choices
   survive ordinary refreshes. Escape/idle preserves reader state.
+- Filing applies to the open conversation and never requires a draft or reply. Star and
+  compose actions name the selected message. Keep filing, draft-save and send outcomes
+  separate. Do not steal keyboard focus on autosave or read refresh. Keep protected
+  message regions out of the editable selection; never store editor text in browser storage.
+  A save is not a send. If the final send result is unknown, offer inspection in Gmail,
+  not a retry. Escape/idle is not Lock or Discard.
 - Back to results and browser Back retain search/page and restore the opened row's focus
   and scroll position after the async list returns, including after reader Escape/wake.
   New keyboard, pointer, input or control-focus intent cancels that pending handoff;

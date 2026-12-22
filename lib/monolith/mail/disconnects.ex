@@ -7,7 +7,9 @@ defmodule Monolith.Mail.Disconnects do
   @owner %{role: :local_owner}
 
   def accept(id, actor) do
-    Access.serial(id, fn -> accept_serial(id, actor) end)
+    Monolith.Google.barrier({:account, id}, fn ->
+      Access.serial(id, fn -> accept_serial(id, actor) end)
+    end)
   end
 
   defp accept_serial(id, actor) do
@@ -30,8 +32,7 @@ defmodule Monolith.Mail.Disconnects do
   end
 
   defp accepted({:ok, operation}, id) do
-    Access.reset(id)
-    notify(id)
+    Mail.notify_change(id)
     {:ok, public(operation)}
   end
 
@@ -71,19 +72,7 @@ defmodule Monolith.Mail.Disconnects do
   defp fence_and_accept(account, actor) do
     generation = Ash.UUID.generate()
 
-    attrs = %{
-      expected_generation: account.generation,
-      generation: generation,
-      status: :disconnected,
-      calendar_enabled: false,
-      inbox_unread_count: nil,
-      inbox_unread_recent_count: nil,
-      inbox_unread_at: nil,
-      inbox_unread_error: nil,
-      last_error: :keychain
-    }
-
-    Mail.update_account!(account, attrs, actor: actor)
+    Access.disconnect!(account, generation)
 
     for entry <-
           Ash.read!(
@@ -132,13 +121,16 @@ defmodule Monolith.Mail.Disconnects do
           remote: if(operation.remote == :claimed, do: :uncertain, else: :unavailable)
         })
 
-        notify(account.id)
+        Mail.notify_change(account.id)
         :ok
 
       true ->
-        Access.reset(account.id)
-        operation = revoke(operation)
-        credentials = if remove_credential(account.id), do: :removed, else: :failed
+        operation = revoke(operation, account)
+
+        credentials =
+          if Access.remove_disconnected(account.id, account.generation) == :ok,
+            do: :removed,
+            else: :failed
 
         {:ok, _} =
           Ash.transact([Account, Disconnection], fn ->
@@ -152,52 +144,20 @@ defmodule Monolith.Mail.Disconnects do
             Mail.update_account!(account, attrs, actor: @owner)
           end)
 
-        notify(account.id)
+        Mail.notify_change(account.id)
         :ok
     end
   end
 
   # Persist claim BEFORE crossing the provider boundary. Rescue can clean up the
   # old credential but can never repeat an exchange with an unknown remote outcome.
-  defp revoke(%{remote: :pending} = operation) do
-    case safe_credential(operation.account_id) do
-      {:ok, token} ->
-        claimed = update(operation, %{remote: :claimed})
-
-        outcome =
-          try do
-            if Access.provider().revoke(token) == :ok, do: :revoked, else: :uncertain
-          rescue
-            _ -> :uncertain
-          catch
-            _, _ -> :uncertain
-          end
-
-        update(claimed, %{remote: outcome})
-
-      _ ->
-        update(operation, %{remote: :unavailable})
-    end
+  defp revoke(%{remote: :pending} = operation, account) do
+    claimed = update(operation, %{remote: :claimed})
+    update(claimed, %{remote: Access.revoke_disconnected(account)})
   end
 
-  defp revoke(%{remote: :claimed} = operation), do: update(operation, %{remote: :uncertain})
-  defp revoke(operation), do: operation
-
-  defp safe_credential(id) do
-    Access.vault().get(id)
-  rescue
-    _ -> {:error, :unavailable}
-  catch
-    _, _ -> {:error, :unavailable}
-  end
-
-  defp remove_credential(id) do
-    Access.vault().delete(id) == :ok
-  rescue
-    _ -> false
-  catch
-    _, _ -> false
-  end
+  defp revoke(%{remote: :claimed} = operation, _), do: update(operation, %{remote: :uncertain})
+  defp revoke(operation, _), do: operation
 
   defp latest(id) do
     Disconnection
@@ -220,7 +180,4 @@ defmodule Monolith.Mail.Disconnects do
       remote: operation.remote,
       revoked: operation.remote == :revoked
     }
-
-  defp notify(id),
-    do: Phoenix.PubSub.broadcast(Monolith.PubSub, "mail:#{id}", {:mail_changed, id})
 end

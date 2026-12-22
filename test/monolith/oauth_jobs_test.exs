@@ -43,10 +43,10 @@ defmodule Monolith.OAuthJobsTest do
   alias Ecto.Adapters.SQL
   alias Monolith.GitHub.Auth
   alias Monolith.Google.Access
-  alias Monolith.Integrations.Google.ClientCredentials
   alias Monolith.Mail
   alias Monolith.Mail.OAuth
   alias Monolith.OAuth.{Exchange, Worker}
+  alias Monolith.TestGoogleGrant
   alias Monolith.TestSupport.OnboardingKeychain
   @owner %{role: :local_owner}
 
@@ -90,8 +90,10 @@ defmodule Monolith.OAuthJobsTest do
       actor: @owner
     )
 
-    :ok =
-      ClientCredentials.save("synthetic-client", "synthetic-secret")
+    assert {:ok, true} =
+             Monolith.Google.save_client_credentials("synthetic-client", "synthetic-secret",
+               actor: @owner
+             )
 
     workspace = Monolith.Workspaces.create_workspace!("Synthetic OAuth", actor: @owner)
     %{session: session, workspace: workspace}
@@ -304,7 +306,7 @@ defmodule Monolith.OAuthJobsTest do
         Access.serial(account.id, fn ->
           task = Task.async(fn -> Worker.perform(job) end)
           assert :claimed = await_claim(id, 100)
-          mutate_google(unquote(mutation), context, account)
+          mutate_while_locked(unquote(mutation), context, account)
           task
         end)
 
@@ -428,7 +430,7 @@ defmodule Monolith.OAuthJobsTest do
   end
 
   defp google_account(context) do
-    Access.accept(
+    TestGoogleGrant.accept(
       context.workspace.id,
       %{subject: "new-subject", email: "new@example.invalid"},
       "prior-refresh",
@@ -437,13 +439,7 @@ defmodule Monolith.OAuthJobsTest do
   end
 
   defp bound_google_attempt(context, capability) do
-    {:ok, account} =
-      Access.accept(
-        context.workspace.id,
-        %{subject: "new-subject", email: "new@example.invalid"},
-        "prior-refresh",
-        :calendar
-      )
+    {:ok, account} = google_account(context)
 
     {:ok, state, _} =
       OAuth.begin(
@@ -466,11 +462,30 @@ defmodule Monolith.OAuthJobsTest do
 
   defp mutate_google(:replace, context, account) do
     assert {:ok, _} =
-             Access.accept(
-               context.workspace.id,
-               %{subject: account.subject, email: account.email},
-               "replacement-refresh"
-             )
+             TestGoogleGrant.consent(context.workspace.id, account, "replacement-refresh")
+  end
+
+  # The other worker is already blocked on the issuer lock. Apply the exact
+  # SQL generation CAS here; running another consent worker would deadlock.
+  defp mutate_while_locked(:replace, _, a) do
+    a
+    |> Ash.Changeset.for_update(
+      :publish_grant,
+      %{
+        expected_generation: a.generation,
+        expected_epoch: a.client_epoch,
+        expected_slot: a.credential_slot,
+        expected_version: a.credential_version,
+        generation: Ash.UUID.generate(),
+        grant_version: Ash.UUID.generate()
+      },
+      actor: %{role: :google_authority}
+    )
+    |> Ash.update!()
+  end
+
+  defp mutate_while_locked(:disconnect, ctx, a) do
+    mutate_google(:disconnect, ctx, a)
   end
 
   defp await_claim(id, remaining) do

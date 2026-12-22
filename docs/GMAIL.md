@@ -1,4 +1,4 @@
-# Read-only Gmail in MONOLITH
+# Gmail in MONOLITH
 
 ## Scope
 
@@ -10,16 +10,51 @@ One local owner unlocks MONOLITH with a password. Google connections are **not**
 owner identities. Connect Google once and attach that connection to one or more
 workspaces. Each workspace can contain several accounts; each inbox, search,
 conversation, cache, job and update remains account-scoped. There is no unified inbox.
-Projects, sending, drafts and archive/read/label changes remain outside current scope.
-Attachment lists appear in opened message details. Files are fetched only on demand, never
-persisted in the mail cache, and limited to 5 MiB per file. Explicit downloads are available
-for bounded attachment types; only JPEG, PNG, GIF and WebP receive inline previews. SVG,
+Reading does not require write access. Projects, creating unrelated messages, permanent
+deletion and automatic mailbox rules are outside the reply-and-organize scope.
+The reader lists attachments in message details. It fetches a file only when you
+preview or download it; it never stores the bytes in the mail cache. Reader downloads
+are limited to 5 MiB per file. Only JPEG, PNG, GIF and WebP receive inline previews. SVG,
 HTML and other active document formats are never rendered inline. Downloads use an
 owner-protected route, safe generic content type, forced attachment disposition and
-`nosniff`; preview bytes use a separate raster-image allowlist. Attachment IDs must match
-metadata from the cached, account-scoped thread, and connection generation is checked
-again after provider fetch. Reading a conversation or fetching an attachment does **not**
-mark it as read in Gmail.
+`nosniff`; preview bytes use a separate raster-image allowlist. Attachment IDs must
+match a cached message in that account. If the session, workspace membership,
+connection generation or mailbox revision changes during a fetch, the old response
+is withheld. Opening a conversation or fetching a file does **not** mark it as read.
+
+### Reply and organize
+
+Gmail actions are available by default, but each account stays read-only until
+you open a conversation, choose **Enable Gmail actions** for that Google account,
+and grant access in Google.
+Google requests the separate `gmail.modify` permission. Upgrading MONOLITH does not
+upgrade a grant. Declining leaves reading available; accepting never repeats the
+button press that opened the prompt.
+
+Set `MONOLITH_GMAIL_WRITES_ENABLED=false` and restart with the current binary to
+keep reading while blocking new write consent, admission and dispatch. Lock first so
+in-flight transports are joined. Never replay an old send or delete its receipt as
+part of rollback. If a send is not confirmed, check Sent in that Gmail account.
+
+Label an open conversation with or without replying. Search the account's Gmail labels
+or create a label. If Gmail creates the label but does not apply it, choose
+**Apply existing label** rather than creating a second label. Importance, Spam and
+Trash also apply to the whole conversation; Trash is not permanent deletion.
+A star belongs to one message. Gmail exposes `STARRED`
+and `IMPORTANT` as system labels: a conversation can contain both important and
+unimportant messages. Missing label evidence is not the same as unimportant.
+
+Reply, Reply All and Forward use the selected message. Check the editable To, Cc and
+Bcc fields before sending. Forward includes the original message and its attachments
+unless you remove files. The dedicated draft upload is limited to 35 MiB of encoded
+message, not 35 MiB of attachment bytes. Large autosaves are spaced out; this limit
+does not increase the ordinary reader's preview or download allowance.
+
+“Saved” means Gmail accepted the draft. Resume that version from MONOLITH or Gmail;
+an edit still uploading is not available in the other app. An external edit may replace
+the version you opened. Review the current draft instead of silently overwriting it.
+Send saves the final edits first, then sends once. If the response is lost, check
+Gmail's Sent and Drafts before acting. MONOLITH must not send again automatically.
 
 This is a macOS-first integration. Automated tests use synthetic providers and vaults,
 not real accounts or credential values. Follow the manual steps below to activate a new
@@ -70,8 +105,8 @@ The Keychain build requires Apple's Command Line Tools (`xcrun swiftc`). The gen
 the target Mac before packaging a release; it must be included in the release's `priv`.
 The helper uses Security.framework and explicit references to the dedicated
 `monolith.keychain-db`, without changing the user's default keychain or search list.
-Gmail refresh tokens use the fixed **MONOLITH Gmail** service and an account UUID,
-not an email address; Google client credentials use **MONOLITH Google OAuth**.
+Gmail refresh tokens use the fixed **MONOLITH Gmail** service and a selected credential
+slot UUID, never an email address. Google client credentials use **MONOLITH Google OAuth**.
 Secrets travel over bounded private stdin/stdout, never argv, temporary files, SQL
 or job arguments. Access tokens are transient in memory. There is no runtime login
 keychain fallback, plaintext fallback or iCloud synchronization. Legacy login
@@ -114,6 +149,7 @@ in **Connections → Gmail**. Use a dedicated project at <https://console.cloud.
    - `openid`
    - `https://www.googleapis.com/auth/userinfo.email` (the console's canonical email scope)
    - `https://www.googleapis.com/auth/gmail.readonly`
+   - `https://www.googleapis.com/auth/gmail.modify` only for optional reply and organize
 
    For optional Calendar agendas, also add:
    - `https://www.googleapis.com/auth/calendar.events.readonly`
@@ -140,9 +176,8 @@ in **Connections → Gmail**. Use a dedicated project at <https://console.cloud.
    For explicit stopped-server maintenance, `bin/monolith mix monolith.google.configure`
    remains available with hidden terminal prompts; it does not start provider work.
    Google Connections reports only local credential presence/availability, not verified
-   Google access. Saving settings does not grant Gmail or Calendar access. Replacing the
-   client leaves existing accounts and grants intact; switching clients may require
-   reconnecting those accounts.
+   Google access. Saving settings does not grant Gmail or Calendar access.
+   Replacing the client invalidates the old client's authority; reconnect affected accounts.
 
 MONOLITH uses `http://localhost:4321/oauth/google/callback` by default. A custom `PORT`
 changes the callback port too. Desktop clients support loopback redirects without
@@ -159,7 +194,7 @@ secret safely distributed inside a desktop application.
 
 ### Consent mode and refresh-token lifetime
 
-`gmail.readonly` is a **restricted** scope. External applications in **Testing** with
+`gmail.readonly` and `gmail.modify` are **restricted** scopes. External applications in **Testing** with
 Gmail grants generally receive refresh tokens that expire after **seven days**. Add
 all intended Google identities as test users while testing. For durable personal use,
 review Google's personal-use exemption, move the consent application to **In production**,
@@ -256,8 +291,9 @@ Authorization uses system-browser code flow, S256 PKCE, offline access, single-u
 Restarting during consent cancels the in-memory attempt safely; start again.
 A denied or expired grant produces a reconnect state, not endless credential retries.
 Successful Gmail and Calendar consent started in onboarding saves and returns to
-`/onboarding/calendar`; only explicitly continuing advances to the review step. Other Gmail
-consent returns directly to `/workspaces/:id` for the explicitly selected receiving workspace.
+`/onboarding/calendar`; only explicitly continuing advances to the review step. New
+Gmail connections return to the chosen workspace. A reader write-consent flow must
+reauthorize its original location and must never replay the action that prompted consent.
 The origin is saved with the single-use OAuth attempt, not taken from callback parameters
 or an arbitrary return URL. Validated setup failures return to the corresponding guide
 step with a generic retry/skip notice. Invalid or expired state and failures outside
@@ -278,7 +314,8 @@ admission and ID-only jobs on `:gmail`, not LiveView tasks. Scoped sensitive inp
 SQLCipher expires after ten minutes and is scrubbed at completion; at most 128 rows remain.
 One current operation per live view supersedes obsolete queued reads. Opaque status/result
 references are observable without PubSub. Private results belong to the authorized view,
-not the short-lived worker; account generation/membership is rechecked when resolving them.
+not the short-lived worker; membership instance, account generation, mailbox revision
+and owner-session validity fence delayed results, including cached fallback.
 View exit, expiry and global Lock discard ephemeral results. These operations do not promise
 recovery of a rendered body after restart: request another read instead.
 

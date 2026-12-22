@@ -43,6 +43,7 @@ function reader(t) {
       removeEventListener: (name, fn, capture) => { assert.equal(capture, true); assert.equal(documentListeners.get(name), fn); documentListeners.delete(name) },
     },
     querySelector: selector => elements.get(selector),
+    querySelectorAll: selector => elements.get(selector) || [],
     addEventListener: (name, fn, capture) => { assert.equal(capture, true); listeners.set(name, fn) },
     removeEventListener: (name, fn, capture) => { assert.equal(capture, true); assert.equal(listeners.get(name), fn); listeners.delete(name) },
   }
@@ -91,6 +92,50 @@ test("reader waits for content, opens latest once, and restores exact row and sc
   assert.equal(r.listeners.size, 0)
   assert.equal(r.documentListeners.size, 0)
   assert.equal(r.viewListeners.size, 0)
+})
+
+test("same-reader revision gaps restore message and header choices by ID, never across scopes", t => {
+  const r = reader(t)
+  const rows = "[data-mail-message]"
+  const message = (id, open, expanded) => {
+    const headers = {open: expanded}
+    return {dataset: {mailMessage: id}, open, headers, querySelector: () => headers}
+  }
+  r.open()
+  r.elements.set(rows, [message("older", true, true), message("latest", false, false)])
+  r.hook.beforeUpdate()
+  r.elements.set(rows, [])
+  r.update({mailLoaded: "false"})
+  r.hook.beforeUpdate()
+  const latest = message("latest", true, true), older = message("older", false, false)
+  const added = message("added", true, false)
+  r.elements.set(rows, [latest, older, added])
+  r.update({mailLoaded: "true"})
+  assert.deepEqual([older.open, older.headers.open, latest.open, latest.headers.open], [true, true, false, false])
+  assert.equal(added.open, true)
+
+  for (const changed of [{mailContext: "replacement-membership"}, {mailThread: "different-thread"}, {mailAccount: "other-account"}]) {
+    r.hook.beforeUpdate()
+    const reused = message("older", false, false)
+    r.elements.set(rows, [reused])
+    r.update(changed)
+    assert.deepEqual([reused.open, reused.headers.open], [false, false])
+    reused.open = true
+    reused.headers.open = true
+  }
+  r.hook.destroyed()
+})
+
+test("focus and reconnect recheck the current reader without sending account, target or private content", t => {
+  const r = reader(t), events = []
+  r.hook.pushEvent = (...args) => events.push(args)
+  r.viewListeners.get("focus")()
+  assert.deepEqual(events, [])
+  r.update({mailAccount: "synthetic-account", mailThread: "older-thread"})
+  r.viewListeners.get("focus")()
+  r.hook.reconnected()
+  assert.deepEqual(events, [["mail:refocus", {}], ["mail:refocus", {}]])
+  r.hook.destroyed()
 })
 
 test("new account/list intent fences a queued reader handoff and discards return memory", t => {

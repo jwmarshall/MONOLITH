@@ -20,6 +20,12 @@ defmodule Monolith.Calendar do
     end
   end
 
+  @doc false
+  defdelegate read_current?(scope), to: Monolith.Calendar.Operations
+
   @doc "Internal lifecycle reset; caller must already hold Google.Access.serial(account_id)."
   defdelegate clear(account_id), to: Monolith.Calendar.Operations
+
+  @doc "Apply a shared grant change inside its publication transaction, retaining deliberate choices."
+  defdelegate rebind(account_id, generation), to: Monolith.Calendar.Operations
 end

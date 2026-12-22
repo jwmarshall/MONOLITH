@@ -6,7 +6,9 @@ defmodule MonolithWeb.CalendarLiveTest do
   alias Ecto.Adapters.SQL
   alias Monolith.{Calendar, Mail, Workspaces}
   alias Monolith.Calendar.State
-  alias Monolith.Integrations.Google.ClientCredentials
+  alias Monolith.Google
+  alias Monolith.Google.Scopes
+  alias Monolith.TestGoogleGrant
   alias Monolith.TestSupport.OnboardingKeychain
   alias MonolithWeb.CalendarComponents
   @owner %{role: :local_owner}
@@ -83,7 +85,10 @@ defmodule MonolithWeb.CalendarLiveTest do
       end)
     end
 
-    :ok = ClientCredentials.save("synthetic-calendar-client", "synthetic-calendar-secret")
+    {:ok, true} =
+      Google.save_client_credentials("synthetic-calendar-client", "synthetic-calendar-secret",
+        actor: @owner
+      )
 
     a = account("a", true)
     b = account("b", true)
@@ -190,9 +195,11 @@ defmodule MonolithWeb.CalendarLiveTest do
     poll(ctx.b, ctx.window)
     send(view.pid, {:calendar_changed, ctx.a.id})
     html = render(view)
-    assert has_element?(view, "#calendar-agenda-account-#{ctx.a.id}", "synthetic:#{ctx.a.id}")
-    refute has_element?(view, "#calendar-agenda-account-#{ctx.a.id}", "synthetic:#{ctx.b.id}")
-    assert has_element?(view, "#calendar-agenda-account-#{ctx.b.id}", "synthetic:#{ctx.b.id}")
+    a_selector = "#calendar-agenda-account-#{ctx.a.id}"
+    b_selector = "#calendar-agenda-account-#{ctx.b.id}"
+    assert has_element?(view, a_selector, "synthetic:#{ctx.a.credential_slot}")
+    refute has_element?(view, a_selector, "synthetic:#{ctx.b.credential_slot}")
+    assert has_element?(view, b_selector, "synthetic:#{ctx.b.credential_slot}")
 
     assert has_element?(
              view,
@@ -300,14 +307,13 @@ defmodule MonolithWeb.CalendarLiveTest do
 
     assert displayed_generation == ctx.a.generation
 
-    current =
-      Monolith.Google.Access.serial(ctx.a.id, fn ->
-        Mail.update_account!(
-          ctx.a,
-          %{generation: Ash.UUID.generate(), expected_generation: ctx.a.generation},
-          actor: @owner
-        )
-      end)
+    assert {:ok, current} =
+             TestGoogleGrant.consent(ctx.workspace.id, ctx.a, nil, :calendar,
+               proof: %{
+                 access_token: "synthetic-calendar-proof",
+                 scopes: Scopes.list(%{calendar: true, write: false})
+               }
+             )
 
     poll(current, ctx.window)
     before = snapshot(current, ctx.window)
@@ -429,7 +435,7 @@ defmodule MonolithWeb.CalendarLiveTest do
 
     html = agenda(ctx.a, ctx.window)
     assert html =~ "Showing a previous local copy"
-    assert html =~ "synthetic:#{ctx.a.id}"
+    assert html =~ "synthetic:#{ctx.a.credential_slot}"
     assert html =~ "Last checked"
     assert html =~ ~s(data-failed="true")
     assert html =~ ~s(data-observed-at="#{DateTime.to_iso8601(observed_at)}")
@@ -508,7 +514,7 @@ defmodule MonolithWeb.CalendarLiveTest do
 
       html = agenda(account, ctx.window)
       assert html =~ warning
-      assert html =~ "synthetic:#{account.id}"
+      assert html =~ "synthetic:#{account.credential_slot}"
       assert html =~ ~s(data-failed="true")
       assert html =~ ~s(data-observed-at="#{DateTime.to_iso8601(before.fetched_at)}")
       refute html =~ "No events today"
@@ -742,15 +748,10 @@ defmodule MonolithWeb.CalendarLiveTest do
   end
 
   defp account(label, enabled) do
-    Mail.save_connection!(
-      %{
-        id: Ash.UUID.generate(),
-        subject: "calendar-live-" <> label,
-        email: label <> "@example.test",
-        generation: Ash.UUID.generate(),
-        calendar_enabled: enabled
-      },
-      actor: @owner
-    )
+    TestGoogleGrant.create!(%{
+      subject: "calendar-live-" <> label,
+      email: label <> "@example.test",
+      calendar_enabled: enabled
+    })
   end
 end

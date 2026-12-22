@@ -4,7 +4,7 @@ defmodule MonolithWeb.CalendarLoggingTest do
   import ExUnit.CaptureLog
 
   alias Monolith.Calendar.State
-  alias Monolith.Integrations.Google.ClientCredentials
+  alias Monolith.Google
   alias Monolith.{Mail, Onboarding}
   alias Monolith.Onboarding.CalendarSetup
   alias Monolith.TestSupport.OnboardingKeychain
@@ -34,22 +34,21 @@ defmodule MonolithWeb.CalendarLoggingTest do
       end)
     end
 
-    :ok = ClientCredentials.save("synthetic-calendar-client", "synthetic-calendar-secret")
+    {:ok, true} =
+      Google.save_client_credentials("synthetic-calendar-client", "synthetic-calendar-secret",
+        actor: @owner
+      )
+
     conn = authenticate_owner(conn)
     {:ok, _} = Onboarding.save_workspace("Calendar logging fixture", actor: @owner)
     {:ok, workspace} = Onboarding.workspace(actor: @owner)
 
     account =
-      Mail.save_connection!(
-        %{
-          id: Ash.UUID.generate(),
-          subject: "synthetic-calendar-logging",
-          email: "synthetic-owner@example.invalid",
-          generation: Ash.UUID.generate(),
-          calendar_enabled: true
-        },
-        actor: @owner
-      )
+      Monolith.TestGoogleGrant.create!(%{
+        subject: "synthetic-calendar-logging",
+        email: "synthetic-owner@example.invalid",
+        calendar_enabled: true
+      })
 
     Mail.attach_account!(%{workspace_id: workspace.id, account_id: account.id}, actor: @owner)
     now = DateTime.utc_now()

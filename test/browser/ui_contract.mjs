@@ -3,6 +3,7 @@
 import assert from "node:assert/strict"
 import {spawn} from "node:child_process"
 import {once} from "node:events"
+import {existsSync} from "node:fs"
 import {chmod, mkdtemp, writeFile} from "node:fs/promises"
 import {tmpdir} from "node:os"
 import path from "node:path"
@@ -16,7 +17,8 @@ assert.ok(path.relative(root, artifacts).startsWith(`..${path.sep}`), "screensho
 console.log(`UI screenshot directory (disposable fixtures and bundled artwork): ${artifacts}`)
 const chrome = spawn(browser, [
   "--headless", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-  `--user-data-dir=${path.join(root, "chrome")}`, "--no-first-run", "--no-default-browser-check",
+  `--user-data-dir=${path.join(root, `chrome-${mode}`)}`, "--no-first-run", "--no-default-browser-check",
+  "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
   "--disable-background-networking", "--disable-component-update", "--disable-sync",
   "about:blank",
 ], {stdio: ["ignore", "ignore", "pipe"]})
@@ -35,6 +37,14 @@ const errors = []
 const cspViolations = []
 const external = []
 const attachmentRequests = []
+const privateFixture = /outside@example\.test|private-review@example\.test|team@example\.test|Quarterly Review|large\.txt|Browser first revision|Reviewed/i
+const privateRun = mode === 'mail-create' || mode === 'mail-resume'
+const privateTransport = {responses: 0, wrongMethod: false, cacheable: false, frameLeak: false}
+// Diagnostics contain only bounded status codes; never print an identifier,
+// private presentation, filename, request, or header from the editor.
+const failedPrivateRequests = new Set()
+const knownReasons = new Set('busy filing_busy editor_busy forbidden unavailable invalid_request locked disabled expired reader_expired conflict stale invalid_recipients invalid_nodes invalid_snapshot invalid_part invalid_address remove_required part_dependency protected_body duplicate read_only edit_in_gmail identity_review unknown gone not_found unauthorized too_large preparation_failed invalid_binding write_disabled send_unknown save_unknown revoked prerequisite_failed not_attempted stale_edit stale_page incomplete invalid_model'.split(' '))
+const privateFailures = new Set()
 const deadline = setTimeout(() => {
   console.error("UI browser suite exceeded its 180-second deadline")
   chrome.kill("SIGKILL")
@@ -279,10 +289,10 @@ async function verifyAccountSwitchFencing() {
   await click('#home-link')
   await home()
   await evaluate('window.accountSwitchSocket = window.liveSocket; true')
-  for (const [id, thread] of [[accountId, 13], [unattachedId, 14]]) {
+  for (const [id, thread] of [[accountId, 'synthetic-thread-13'], [unattachedId, 'writer-conversation']]) {
     await click(`#open-home-account-${id}`)
     await waitFor("document.querySelector('#home-inbox #mail-threads')?.getAttribute('aria-busy') === 'false'", 'account inbox before delayed reader switch')
-    await click(`#mail-thread-synthetic-thread-${thread}`)
+    await click(`#mail-thread-${thread}`)
     await waitFor("!!document.querySelector('#mail-loading')", 'provider read is pending before switching account')
     await click('#home-link')
     await home()
@@ -294,7 +304,7 @@ async function verifyAccountSwitchFencing() {
   await readerLoaded()
   assert.equal(await evaluate("document.querySelector('#mail-conversation-heading').textContent.trim()"), 'Synthetic conversation 15')
   assert.equal(await evaluate("window.accountSwitchSocket === window.liveSocket"), true, 'switches preserve the live stage rather than replacing the page')
-  assert.equal(await evaluate("document.querySelector('#mail-panel').textContent.includes('Synthetic conversation 14') || document.querySelector('#mail-panel').textContent.includes('Synthetic conversation 13')"), false, 'obsolete A and B readers cannot replace the current result')
+  assert.equal(await evaluate("document.querySelector('#mail-panel').textContent.includes('Synthetic review') || document.querySelector('#mail-panel').textContent.includes('Synthetic conversation 13')"), false, 'obsolete A and B readers cannot replace the current result')
   console.log('PASS A to B to A during delayed reads: same LiveSocket, current account and no obsolete conversation publication')
 }
 
@@ -736,7 +746,7 @@ async function verifyNavigationHistory() {
   await click('#mail-back')
   await waitFor("document.querySelector('#mail-threads')?.getAttribute('aria-busy') === 'false'", 'direct-reader fallback to results')
   assert.equal(await evaluate('location.pathname + location.search'), `/accounts/${accountId}/mail?q=synthetic&page_token=fixture-page`)
-  assert.equal(await evaluate("document.querySelector('#mail-search input').value"), 'synthetic')
+  assert.equal(await evaluate("document.querySelector('.mail-search input[type=search]').value"), 'synthetic')
   await screenshot('navigation-deep-link-results')
   await send('Page.navigate', {url: origin + '/accounts/00000000-0000-4000-8000-000000000099/mail'})
   await waitFor("location.pathname === '/workspaces' && !!document.querySelector('#workspace-list') && !!document.querySelector('#flash-error')", 'unavailable account link visibly canonicalizes to Workspaces')
@@ -1020,7 +1030,7 @@ async function verifyInboxIdentityFit() {
   await waitFor("document.querySelector('#home-inbox #mail-threads')?.getAttribute('aria-busy') === 'false'", 'long-address inbox')
   await expandSidebar()
   const fit = await evaluate(`(() => {
-    const heading = document.querySelector('#mail-heading'), search = document.querySelector('#mail-search');
+    const heading = document.querySelector('#mail-heading'), search = document.querySelector('.mail-search');
     const rect = heading.getBoundingClientRect(), form = search.getBoundingClientRect();
     return {height: rect.height, lineHeight: parseFloat(getComputedStyle(heading).lineHeight),
       identityWidth: rect.width, searchWidth: form.width, overflow: document.querySelector('#workspace-content').scrollWidth > document.querySelector('#workspace-content').clientWidth};
@@ -1035,6 +1045,232 @@ async function verifyInboxIdentityFit() {
   await send('Emulation.setDeviceMetricsOverride', {width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false})
   await click('#home-link')
   await home()
+}
+
+const writerThread = '#mail-thread-writer-conversation'
+const panel = '[data-editor-panel]:not([hidden])'
+const fields = `${panel} [data-editor-fields]:not([hidden])`
+const privateTimeout = 35_000
+
+async function unlockMailbox() {
+  await click('#owner-password')
+  await send('Input.insertText', {text: 'synthetic browser owner password'})
+  await click('#owner-unlock-form button[type=submit]')
+  await waitFor("!!document.querySelector('#home-accounts') && window.liveSocket?.getSocket().isConnected()", 'mailbox owner signed in')
+  await focused()
+}
+
+async function workspaceLanding() {
+  await click('#show-workspaces')
+  await waitFor(`!!document.querySelector('#open-${workspaceId}')`, 'workspace directory')
+  await click(`#open-${workspaceId}`)
+  await waitFor("!!document.querySelector('#add-integration')", 'workspace account list')
+}
+
+async function attachWriter() {
+  await click('#add-integration')
+  await waitFor(`!!document.querySelector('#attach-${unattachedId}:enabled')`, 'writer is available for attachment')
+  await click(`#attach-${unattachedId}`)
+  await waitFor(`!!document.querySelector('#mail-account-${unattachedId} .home-account-open')`, 'writer attached')
+}
+
+async function writerReader(inbox) {
+  await click(inbox)
+  await waitFor(`!!document.querySelector('${writerThread}')`, 'writer account inbox')
+  assert.equal(await evaluate("!!document.querySelector('#mail-thread-synthetic-thread-1')"), false, 'writer does not receive read-only account threads')
+  await click(writerThread)
+  await writerReady()
+}
+
+async function writerReady() {
+  await waitFor(`document.querySelector('#mail-conversation')?.getAttribute('aria-busy') === 'false' &&
+    !!document.querySelector('#mail-message-writer-latest') && !!document.querySelector('[data-filing="labels"]:enabled')`, 'authorized writer reader')
+  assert.equal(await evaluate("document.querySelector('#mail-conversation-heading').textContent.trim()"), 'Synthetic review')
+}
+
+async function envelope(name) {
+  return evaluate(`Array.from(document.querySelectorAll('[data-editor-envelope] input[aria-label^="${name} recipient "]'), e => e.value)`)
+}
+
+async function noPrivatePersistence() {
+  const clean = await evaluate(`(() => {
+    const privateFixture = ${privateFixture};
+    return !privateFixture.test(decodeURIComponent(location.href)) &&
+      [sessionStorage,localStorage].every(store => Object.entries(store).every(([k,v]) => !privateFixture.test(k) && !privateFixture.test(v)));
+  })()`)
+  assert.equal(clean, true, 'private editor/filing values are absent from URL and browser storage')
+}
+
+// Jump directly between two real same-document history entries. Clicking Home
+// between assertions would unmount the focused input and mask a morphing bug.
+async function accountSearchHistory() {
+  const search = '.mail-search input[type=search]'
+  const entries = new Map()
+  const inbox = id => `location.pathname === '/accounts/${id}/mail' &&
+    document.querySelector('#home-inbox #mail-threads')?.getAttribute('aria-busy') === 'false' &&
+    !!document.querySelector('${id === accountId ? '#mail-thread-synthetic-thread-1' : writerThread}')`
+
+  await evaluate('void (window.mailHistorySocket = window.liveSocket)')
+  for (const id of [accountId, unattachedId]) {
+    await click(`#open-home-account-${id}`)
+    await waitFor(inbox(id), 'account inbox entered through Home')
+    const history = await send('Page.getNavigationHistory')
+    entries.set(id, history.entries[history.currentIndex].id)
+    if (id === accountId) {
+      await click('#home-link')
+      await home()
+    }
+  }
+
+  for (const [next, draft] of [[accountId, 'writer-only draft query'], [unattachedId, 'reader-only draft query']]) {
+    await click(search)
+    await send('Input.insertText', {text: draft})
+    assert.equal(await evaluate(`document.activeElement.matches('${search}') && document.activeElement.value === ${JSON.stringify(draft)}`), true)
+    await send('Page.navigateToHistoryEntry', {entryId: entries.get(next)})
+    await waitFor(inbox(next), 'history switched accounts without unmounting via Home')
+    assert.deepEqual(await evaluate(`(() => {
+      const field = document.querySelector('${search}'), data = new FormData(field.form);
+      return [window.mailHistorySocket === window.liveSocket, data.get('mail_search[account_id]'), field.value,
+        data.get('mail_search[query]'), location.search,
+        [...document.querySelectorAll('input')].some(input => input.value === ${JSON.stringify(draft)})];
+    })()`), [true, next, '', '', '', false], 'Back/Forward replaces the old focused query and form authority together')
+  }
+  await click('#home-link')
+  await home()
+}
+
+async function mailCreate() {
+  await unlockMailbox()
+  await accountSearchHistory()
+  await click(`#open-home-account-${accountId}`)
+  await waitFor("!!document.querySelector('#mail-thread-synthetic-thread-1')", 'read account inbox')
+  await click('#mail-thread-synthetic-thread-1')
+  await readerLoaded()
+  assert.match(await evaluate("document.querySelector('#mail-conversation').textContent"), /Read-only conversation/)
+  assert.match(await evaluate("document.querySelector('#mail-conversation').textContent"), /Conversation importance:\s*Mixed/)
+  assert.match(await evaluate("document.querySelector('#mail-conversation .mail-message-star').textContent"), /Starred/)
+  assert.equal(await evaluate("!!document.querySelector('#mail-conversation [data-filing], #mail-conversation [data-mail-compose]')"), false)
+  assert.equal(await evaluate("document.querySelector('.mail-grant-form input[name=expected_account_id]')?.value"), accountId)
+
+  await workspaceLanding()
+  await attachWriter()
+  await writerReader(`#mail-account-${unattachedId} .home-account-open`)
+  assert.equal(await evaluate("!!document.querySelector('#mail-conversation .mail-grant-form')"), false)
+  assert.equal(await evaluate("document.querySelector('[data-source=writer-earlier][data-filing=star]').getAttribute('aria-pressed')"), 'true')
+  assert.equal(await evaluate("document.querySelector('[data-source=writer-latest][data-filing=star]').getAttribute('aria-pressed')"), 'false')
+  await click('[data-filing=labels]')
+  await waitFor("document.activeElement.matches('[data-label-search]')", 'authorized label list', privateTimeout)
+  await send('Input.insertText', {text: 'quarterly'})
+  const options = await evaluate("Array.from(document.querySelectorAll('[data-label-options] button'), b => b.textContent)")
+  assert.deepEqual(options, ['Apply Quarterly Review', 'Remove Quarterly Review'])
+  await click('[data-label-options] button[data-desired=true]')
+  await waitFor("document.querySelector('[data-filing-status]')?.textContent.includes('confirmed by Gmail') || document.querySelector('#mail-recent-outcomes')?.textContent.match(/Apply label:\\s*Confirmed/i)", 'filing confirmed independently of draft work', privateTimeout)
+  assert.equal(await evaluate(`!!document.querySelector('${panel}, [data-mail-compose=resume]')`), false, 'filing alone opens no editor and creates no draft')
+
+  await click('#mail-message-writer-earlier > summary')
+  await click('#mail-message-writer-earlier [data-mail-compose=reply_all]')
+  await waitFor(`!!document.querySelector('${fields}')`, 'reply-all model for earlier message', privateTimeout)
+  assert.deepEqual(await envelope('To'), ['team@example.test', 'bo@example.test'])
+  assert.deepEqual(await envelope('Cc'), ['cy@example.test'])
+  assert.deepEqual(await envelope('Bcc'), [])
+  await click('input[aria-label="Cc recipient 1"]')
+  await key('Enter')
+  assert.equal(await evaluate(`!!document.querySelector('${fields}')`), true, 'Enter in a recipient field does not send or close the editor')
+  await click('[data-editor-body] [data-edit-line][contenteditable=true]')
+  await send('Input.insertText', {text: 'Browser first revision'})
+  await waitFor("document.querySelector('[data-editor-status]')?.textContent === 'Saved to Gmail.'", 'confirmed first save without a Send gesture', privateTimeout)
+  await waitFor("new URL(location.href).searchParams.has('draft') && new URL(location.href).searchParams.has('membership')", 'workspace draft has a membership-bound locator')
+  await noPrivatePersistence()
+  const oldLocation = await evaluate('location.href')
+  await click('[data-editor-close]')
+  await waitFor(`!document.querySelector('${panel}') && !new URL(location.href).searchParams.has('draft')`, 'close returns to original conversation')
+  await workspaceLanding()
+  const detach = `#detach-${unattachedId}`
+  const detachIdentity = () => evaluate(`(() => {
+    const button = document.querySelector('${detach}')
+    return ['id', 'workspace_id', 'membership_id'].map(key => button.getAttribute('phx-value-' + key))
+  })()`)
+  const oldMembership = new URL(oldLocation).searchParams.get('membership')
+  assert.deepEqual(await detachIdentity(), [unattachedId, workspaceId, oldMembership], 'native detach targets the exact rendered membership')
+  await click(detach)
+  await waitFor(`!document.querySelector('#mail-account-${unattachedId}')`, 'old membership removed')
+  await attachWriter()
+  const [account, workspace, newMembership] = await detachIdentity()
+  assert.deepEqual([account, workspace], [unattachedId, workspaceId])
+  assert.match(newMembership, /^[\da-f-]{36}$/i)
+  assert.notEqual(newMembership, oldMembership, 'reattachment has a distinct identity')
+  // This is the browser's actual old address, not a fabricated or patched route.
+  await send('Page.navigate', {url: oldLocation})
+  await writerReady()
+  await waitFor("!new URL(location.href).searchParams.has('draft') && !new URL(location.href).searchParams.has('membership')", 'reattachment cannot authorize the old draft location')
+  assert.equal(await evaluate(`!!document.querySelector('${panel}, [data-resume-link]:not([data-resume-link=""])')`), false)
+  console.log('PASS account-scoped reader, independent label filing, earlier-message reply-all save and stale workspace draft locator')
+}
+
+async function selectParagraphText(selector) {
+  await click(selector)
+  // Native keyboard selection stays inside the chosen paragraph; no DOM, model,
+  // range or HTML injection in the page under test.
+  for (const [key, code, modifiers] of [['Home', 36, 0], ['End', 35, 8]]) {
+    const event = {key, code: key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code, modifiers}
+    await send('Input.dispatchKeyEvent', {type: 'keyDown', ...event})
+    await send('Input.dispatchKeyEvent', {type: 'keyUp', ...event})
+  }
+}
+
+async function mailResume() {
+  await unlockMailbox()
+  // A fresh browser profile has never seen the first editor, its DOM or its
+  // session. Only the stable draft link and the synthetic Gmail rendition remain.
+  await writerReader(`#open-home-account-${unattachedId}`)
+  await click('#mail-draft-chooser > summary')
+  const resume = '#mail-draft-chooser [data-mail-compose=resume]:enabled'
+  await waitFor(`document.querySelectorAll('${resume}').length === 1`, 'exactly one linked draft in this conversation')
+  await click(resume)
+  await waitFor(`!!document.querySelector('${fields}')`, 'fresh revision from Gmail', privateTimeout)
+  assert.deepEqual(await envelope('To'), ['outside@example.test'])
+  assert.deepEqual(await envelope('Cc'), ['last@example.test'])
+  assert.deepEqual(await envelope('Bcc'), ['private-review@example.test'])
+  assert.equal(await evaluate("!!document.querySelector('[data-editor-files] input[type=checkbox]:checked')"), true)
+  assert.match(await evaluate("document.querySelector('[data-editor-files]').textContent"), /large\.txt/)
+  assert.deepEqual(await evaluate("Array.from(document.querySelector('[data-editor-body]').children, el => [el.matches('[data-protected-block]'),el.textContent])"),
+    [[false, 'Intro'], [true, 'Read-only Gmail content · preserved in this draft'], [false, 'End']])
+  assert.equal(await evaluate("!!document.querySelector('[data-editor-body] code, [data-editor-body] img, [data-editor-body] script')"), false)
+  const last = '[data-editor-body] [data-protected-block] + [data-edit-line][contenteditable=true]'
+  await selectParagraphText(last)
+  assert.equal(await evaluate('String(getSelection())'), 'End')
+  await send('Input.insertText', {text: 'Reviewed'})
+  await selectParagraphText(last)
+  assert.equal(await evaluate('String(getSelection())'), 'Reviewed')
+  await evaluate(`document.querySelector('[data-format=italic]').focus()`)
+  await key('Enter')
+  await waitFor("document.querySelector('[data-protected-block] + [data-edit-line] em')?.textContent === 'Reviewed'", 'native keyboard formatting beside protected region')
+  // Zero-content fixture markers live outside the browser in its disposable
+  // root. Hold the *actual* older provider update across the trusted Send click;
+  // do not force an app state or depend on typing faster than the autosave timer.
+  const pendingSave = path.join(root, 'older-save-pending')
+  const deadline = Date.now() + 50_000 // includes the large-upload cooldown
+  while (!existsSync(pendingSave)) {
+    if (Date.now() >= deadline) throw new Error('Older synthetic Gmail autosave never reached the provider')
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  await click('button[aria-label="Remove Cc recipient 1"]')
+  assert.deepEqual(await envelope('Cc'), [], 'last visible Cc really removed before click')
+  await click('[data-editor-send]')
+  await waitFor("!!document.querySelector('[data-editor-body] [data-edit-line][aria-readonly=true]')", 'one Send gesture froze the final editor before the older save finished')
+  await writeFile(path.join(root, 'release-older-save'), '', {flag: 'wx', mode: 0o600})
+  await waitFor("document.querySelector('[data-editor-status]')?.textContent.startsWith('Sent.') || document.querySelector('#mail-recent-outcomes')?.textContent.match(/Send:\\s*Confirmed/i)", 'single explicit click confirmed by Gmail', privateTimeout)
+  // Confirmed writes invalidate the read projection; assert the refetched
+  // conversation, not the transient loading heading.
+  await writerReady()
+  await waitFor("document.activeElement?.matches('#mail-conversation-heading, [data-mail-compose]')", 'confirmed Send returns keyboard focus to the original conversation', privateTimeout)
+  await noPrivatePersistence()
+  const beforeReload = await evaluate('performance.timeOrigin')
+  await send('Page.reload')
+  await waitFor(`performance.timeOrigin !== ${beforeReload} && window.liveSocket?.getSocket().isConnected()`, 'new document and live session after Send')
+  await writerReady()
+  await waitFor("!document.querySelector('[data-mail-compose=resume]') && document.querySelector('#mail-recent-outcomes')?.textContent.includes('Send: confirmed by Gmail')", 'reload restores the confirmed Send outcome, not an editable draft or send continuation')
+  console.log('PASS fresh browser resume of larger externally edited draft, keyboard formatting, last Cc removal and one confirmed Send')
 }
 
 try {
@@ -1063,6 +1299,22 @@ try {
       errors.push("Uncaught page exception")
     } else if (message.method === "Runtime.bindingCalled" && message.params.name === "uiCspViolation") {
       cspViolations.push("CSP violation")
+    } else if (privateRun && ['Network.webSocketFrameSent', 'Network.webSocketFrameReceived'].includes(message.method)) {
+      // Test only known synthetic sentinels; never retain frames as evidence.
+      privateTransport.frameLeak ||= privateFixture.test(message.params.response.payloadData)
+    } else if (privateRun && message.method === 'Network.responseReceived' && message.params.response.url === `${origin}/mail/editor`) {
+      privateTransport.responses++
+      const headers = Object.entries(message.params.response.headers)
+      if (message.params.response.status >= 400) {
+        privateFailures.add(message.params.response.status)
+        failedPrivateRequests.add(message.params.requestId)
+      }
+      privateTransport.cacheable ||= !headers.some(([key, value]) => key.toLowerCase() === 'cache-control' && /\bno-store\b/i.test(value))
+    } else if (privateRun && message.method === 'Network.loadingFinished' && failedPrivateRequests.delete(message.params.requestId)) {
+      send('Network.getResponseBody', {requestId: message.params.requestId}, message.sessionId).then(({body}) => {
+        const reason = JSON.parse(body)?.error
+        privateFailures.add(knownReasons.has(reason) ? reason : 'unrecognized_error')
+      }).catch(() => {})
     } else if (message.method === "Page.javascriptDialogOpening") {
       const {type, message: text, url} = message.params
       const accepted = type === 'confirm' && new URL(url).origin === origin && expectedDisconnect !== null &&
@@ -1072,6 +1324,9 @@ try {
       send('Page.handleJavaScriptDialog', {accept: accepted}, message.sessionId).catch(() => {})
     } else if (message.method === "Fetch.requestPaused") {
       const {requestId, request} = message.params
+      if (privateRun && request.url.startsWith(`${origin}/mail/editor`)) {
+        privateTransport.wrongMethod ||= request.url !== `${origin}/mail/editor` || request.method !== 'POST'
+      }
       if (/\/attachments\//.test(request.url)) attachmentRequests.push(request.url)
       if (failStageImages && request.url.startsWith(`${origin}/stage/background/`)) {
         send("Fetch.failRequest", {requestId, errorReason: "Failed"}, message.sessionId).catch(() => {})
@@ -1099,6 +1354,16 @@ try {
   await waitFor("!!document.querySelector('#owner-unlock-form') && [...document.querySelectorAll('link[rel=stylesheet]')].some(link => link.sheet)", "styled static unlock")
   if (mode === 'bundled-default') {
     await verifyEmptyInstallation()
+  } else if (privateRun) {
+    if (mode === 'mail-create') await mailCreate()
+    else await mailResume()
+    assert.deepEqual(errors, [], 'no uncaught editor/filing errors')
+    assert.deepEqual(cspViolations, [], 'private reader does not violate CSP')
+    assert.deepEqual(external, [], 'mail data never requests an off-origin resource')
+    assert.ok(privateTransport.responses > 0, 'private operations used the private HTTP endpoint')
+    assert.equal(privateTransport.wrongMethod, false, 'private operations use POST without URL parameters')
+    assert.equal(privateTransport.cacheable, false, 'private results cannot be cached')
+    assert.equal(privateTransport.frameLeak, false, 'no synthetic private labels, envelopes, filenames or edits crossed the LiveView socket')
   } else {
   assert.equal(await evaluate("document.querySelector('#owner-stage [phx-hook], #owner-stage [inert]') === null"), true)
   assert.notEqual(await evaluate("getComputedStyle(document.querySelector('#owner-stage-background')).filter"), "none")
@@ -1365,7 +1630,7 @@ try {
     return context.top >= 0 && Math.abs(context.top + context.height / 2 - mark.top - mark.height / 2) <= 1 && heading.top >= context.bottom;
   })()`), true, "account context and Lock remain visible, aligned with the sidebar mark above the inbox heading")
   assert.equal(await evaluate(`(() => {
-    const input = document.querySelector('#mail-search input'), button = document.querySelector('#mail-search button');
+    const input = document.querySelector('.mail-search input[type=search]'), button = document.querySelector('.mail-search button');
     const field = input.getBoundingClientRect(), submit = button.getBoundingClientRect();
     return field.width >= 100 && field.height >= 44 && Math.abs(field.right - submit.left) <= 1 &&
       field.height === submit.height && getComputedStyle(input).fontSize === getComputedStyle(button).fontSize &&
@@ -1393,7 +1658,7 @@ try {
   assert.equal(await evaluate("getComputedStyle(document.querySelector('.mail-thread')).backgroundColor"),
     "rgba(0, 0, 0, 0)", "leaving the row restores its transparent surface")
   await evaluate("document.querySelector('#workspace-content').scrollTop = 100")
-  await evaluate("document.querySelector('#mail-search input').focus({preventScroll: true})")
+  await evaluate("document.querySelector('.mail-search input[type=search]').focus({preventScroll: true})")
   await send("Input.insertText", {text: "synthetic draft"})
   const inboxScroll = await evaluate("document.querySelector('#workspace-content').scrollTop")
   assert.ok(inboxScroll > 0, "synthetic inbox must really scroll")
@@ -1405,8 +1670,8 @@ try {
   await focused()
   assert.equal(await evaluate("document.querySelector('#mail-heading').textContent.trim()"), "browser@example.test")
   assert.ok(Math.abs(await evaluate("document.querySelector('#workspace-content').scrollTop") - inboxScroll) <= 1, "wake preserves inbox scroll within CSS-pixel rounding")
-  assert.equal(await evaluate("document.querySelector('#mail-search input').value"), 'synthetic drafta', 'first wake key types into the preserved search draft without replay')
-  await evaluate("document.querySelector('#mail-search input').value = ''")
+  assert.equal(await evaluate("document.querySelector('.mail-search input[type=search]').value"), 'synthetic drafta', 'first wake key types into the preserved search draft without replay')
+  await evaluate("document.querySelector('.mail-search input[type=search]').value = ''")
   await elapsedIdle()
   await landscape()
   assert.equal(await evaluate("!!document.querySelector('#home-inbox #mail-account-view')"), true)
@@ -1748,10 +2013,10 @@ try {
       await click(`#open-home-account-${accountId}`)
       await waitFor("document.querySelector('#home-inbox #mail-threads')?.getAttribute('aria-busy') === 'false'", "inbox for search layout checks")
       const searchDimensions = await evaluate(`(() => {
-        const input = document.querySelector('#mail-search input');
-        const button = document.querySelector('#mail-search button');
+        const input = document.querySelector('.mail-search input[type=search]');
+        const button = document.querySelector('.mail-search button');
         const identity = document.querySelector('.mail-inbox-heading .mail-account-identity').getBoundingClientRect();
-        const form = document.querySelector('#mail-search').getBoundingClientRect();
+        const form = document.querySelector('.mail-search').getBoundingClientRect();
         const field = input.getBoundingClientRect();
         const submit = button.getBoundingClientRect();
         const pane = document.querySelector('#workspace-content');
@@ -1767,7 +2032,7 @@ try {
       if (!forced) await screenshot(`inbox-${width}`)
       assert.ok(width > 800 ? searchDimensions.searchLeft >= searchDimensions.identityRight : searchDimensions.searchTop >= searchDimensions.identityBottom,
         `identity/search split on desktop and stack on narrow screens: ${JSON.stringify(searchDimensions)}`)
-      assert.equal(await evaluate("document.querySelector('#mail-search input').getAttribute('aria-label')"), "Search Gmail")
+      assert.equal(await evaluate("document.querySelector('.mail-search input[type=search]').getAttribute('aria-label')"), "Search Gmail")
       // Distinct uncached threads exercise actual loading at every preference/width.
       const threadNumber = (forced ? 16 : 14) + (width === 390 ? 1 : 0)
       await click(`#mail-thread-synthetic-thread-${threadNumber}`)
@@ -1819,9 +2084,11 @@ try {
       assert.equal(await evaluate(`document.querySelector('#credential-check-${accountId}').textContent.includes('Google access not checked')`), true)
       assert.equal(await evaluate(`document.querySelector('#credential-check-${accountId} time').hasAttribute('datetime')`), true)
       assert.equal(await evaluate("document.querySelector('#connections-panel').textContent.includes('synthetic-refresh')"), false, "credential never reaches browser")
-      await click("#check-credentials-00000000-0000-4000-8000-000000000005")
-      await waitFor("document.querySelector('#credential-check-00000000-0000-4000-8000-000000000005')?.textContent.includes('(locked)')", "Gmail item access denial is distinct from an absent credential")
-      assert.equal(await evaluate("document.querySelector('#credential-check-00000000-0000-4000-8000-000000000005').textContent.includes('An unlocked keychain can still deny this item')"), true)
+      const lockedId = await evaluate(`Array.from(document.querySelectorAll('.gmail-connection-card'))
+        .find(row => row.textContent.includes('secondary-5@example.test')).querySelector('[id^="check-credentials-"]').id.slice('check-credentials-'.length)`)
+      await click(`#check-credentials-${lockedId}`)
+      await waitFor(`document.querySelector('#credential-check-${lockedId}')?.textContent.includes('(locked)')`, "Gmail item access denial is distinct from an absent credential")
+      assert.equal(await evaluate(`document.querySelector('#credential-check-${lockedId}').textContent.includes('An unlocked keychain can still deny this item')`), true)
       await click("#gmail-keychain-help summary")
       assert.equal(await evaluate("document.querySelector('#gmail-keychain-help').open"), true)
       const priorCheckTime = await evaluate(`document.querySelector('#credential-check-${accountId} time').getAttribute('datetime')`)
@@ -2035,6 +2302,7 @@ try {
   }
 } catch (error) {
   console.error(error.stack)
+  if (privateRun && privateFailures.size) console.error('Private endpoint failures:', [...privateFailures])
   if (socket?.readyState === WebSocket.OPEN) {
     await screenshot("failure").catch(() => console.error("Failure screenshot unavailable"))
     console.error(await evaluate(`JSON.stringify({url: location.pathname + location.search, entered: document.querySelector('#main-content')?.dataset.entered, pressed: document.querySelector('#workspace-pane')?.getAttribute('aria-pressed'), inert: document.querySelector('#workspace-content')?.inert, reduced: matchMedia('(prefers-reduced-motion: reduce)').matches, title: document.title, home: !!document.querySelector('#home-overview'), current: document.querySelector('#home-link')?.getAttribute('aria-current'), inbox: !!document.querySelector('#home-inbox'), active: document.activeElement?.id, heading: document.querySelector('#directory-heading')?.textContent.trim(), sceneBusy: document.querySelector('#scenes-panel')?.getAttribute('aria-busy'), sceneCards: document.querySelectorAll('#scene-gallery > li.scene-card').length, sceneImages: Array.from(document.querySelectorAll('#scene-gallery img'), image => ({id: image.id, loaded: image.dataset.loaded, width: image.naturalWidth}))})`).catch(() => "Browser state unavailable"))

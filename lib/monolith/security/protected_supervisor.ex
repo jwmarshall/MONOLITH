@@ -2,7 +2,7 @@ defmodule Monolith.Security.ProtectedSupervisor do
   @moduledoc "Database and background processes whose lifetime is bounded by vault unlock."
   use Supervisor
 
-  alias Monolith.Security.{Database, LeaseGuard}
+  alias Monolith.Security.{Database, LeaseGuard, Vault}
   alias Monolith.StageDesigner
 
   def start_link(key, handle, guard) do
@@ -31,6 +31,9 @@ defmodule Monolith.Security.ProtectedSupervisor do
         id: Monolith.StageDesigner.DefaultScene,
         start: {Monolith.StageDesigner.BundledScenes, :initialize, []}
       },
+      {Monolith.Google.DispatchGate, unmanaged: not Vault.enabled?()},
+      Monolith.Mail.DraftBuffer,
+      Monolith.Mail.ReaderReturn,
       Monolith.Mail.OAuth,
       Monolith.GitHub.Auth,
       Monolith.Mail.ViewData,

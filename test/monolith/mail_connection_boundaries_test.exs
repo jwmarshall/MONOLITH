@@ -59,20 +59,23 @@ defmodule Monolith.MailConnectionBoundariesTest do
   use Monolith.DataCase, async: false
   use Oban.Testing, repo: Monolith.Repo, engine: Oban.Engines.Lite
 
-  alias Monolith.Google.Access
+  alias Monolith.Google
+  alias Monolith.Google.Scopes
   alias Monolith.Mail
   alias Monolith.Mail.PollWorker
   alias Monolith.MailConnectionBoundariesTest.{RaisingProvider, Vault}
+  alias Monolith.TestGoogleGrant, as: Grant
 
   @owner %{role: :local_owner}
 
   setup do
     start_supervised!(Vault)
     {:ok, _} = Monolith.TestMail.start()
-    keys = [:gmail_vault, :gmail_provider]
+    keys = [:gmail_vault, :gmail_provider, :gmail_writes_enabled]
     previous = Keyword.take(Application.get_all_env(:monolith), keys)
     Application.put_env(:monolith, :gmail_vault, Vault)
     Application.put_env(:monolith, :gmail_provider, Monolith.TestGoogle)
+    Application.put_env(:monolith, :gmail_writes_enabled, true)
 
     on_exit(fn ->
       for key <- keys do
@@ -85,7 +88,7 @@ defmodule Monolith.MailConnectionBoundariesTest do
 
     workspace = Monolith.Workspaces.create_workspace!("Connection boundary", actor: @owner)
     identity = %{subject: "boundary-subject", email: "boundary@example.invalid"}
-    {:ok, account} = Access.accept(workspace.id, identity, "synthetic-prior-refresh")
+    {:ok, account} = Grant.accept(workspace.id, identity, "synthetic-prior-refresh")
     account = Mail.get_account!(account.id, actor: @owner)
     Phoenix.PubSub.subscribe(Monolith.PubSub, "mail:#{account.id}")
     Vault.reset_calls()
@@ -99,135 +102,166 @@ defmodule Monolith.MailConnectionBoundariesTest do
     }
   end
 
-  test "invalid consent is rejected and missing workspaces compensate without changing connections",
-       context do
-    for {token, capability} <- [{"", :gmail}, {nil, :gmail}, {"replacement", :unknown}] do
-      assert {:error, :reconnect} =
-               Access.accept(context.workspace.id, context.identity, token, capability)
-    end
+  test "an unsolicited wider code never widens ordinary local consent", c do
+    scopes = Scopes.list(%{write: true, calendar: true})
 
-    assert Vault.calls() == []
-    assert_unchanged(context)
+    assert {:ok, a} =
+             Grant.consent(c.workspace.id, c.account, "new-token", :gmail, scopes: scopes)
 
-    assert {:error, :unavailable} =
-             Access.accept(Ash.UUID.generate(), context.identity, "replacement")
+    refute a.write_enabled
+    refute a.calendar_enabled
+    assert a.credential_slot != c.account.credential_slot
+    assert a.generation != c.account.generation
+    assert Vault.tokens() == %{a.credential_slot => "new-token"}
+  end
 
-    assert Vault.calls() == [
-             {:get, context.account.id},
-             {:put, context.account.id},
-             {:put, context.account.id}
-           ]
-
-    assert_unchanged(context)
-    Vault.reset_calls()
-
-    assert {:error, :unavailable} =
-             Access.accept(
-               context.workspace.id,
-               %{subject: nil, email: "x@example.invalid"},
-               "replacement"
+  test "a write upgrade requires its exact scope set, same subject and release flag", c do
+    assert {:error, :forbidden} =
+             Grant.consent(c.workspace.id, c.account, "new-token", :write,
+               scopes: Scopes.list(%{write: false, calendar: false})
              )
 
-    assert Vault.calls() == []
-    assert_unchanged(context)
+    assert {:error, :wrong_account} =
+             Grant.consent(c.workspace.id, c.account, "new-token", :write,
+               subject: "different-subject"
+             )
+
+    assert Vault.tokens() == c.tokens
+    assert current(c) == c.account
+    Application.put_env(:monolith, :gmail_writes_enabled, false)
+
+    assert {:error, :invalid_request} =
+             Grant.consent(c.workspace.id, c.account, "new-token", :write)
+
+    assert current(c) == c.account
   end
 
-  test "an unexpected vault read result cannot be mistaken for an absent credential", context do
-    Vault.mode(:read, {:private_payload, "synthetic credential"})
+  test "each optional upgrade preserves and requires every previously enabled capability", c do
+    {:ok, writable} = Grant.consent(c.workspace.id, c.account, "write-only", :write)
 
-    assert {:error, {:keychain, :unavailable}} =
-             Access.accept(context.workspace.id, context.identity, "replacement")
+    assert {:error, :forbidden} =
+             Grant.consent(c.workspace.id, writable, "incomplete", :calendar,
+               scopes: Scopes.list(%{calendar: true, write: false})
+             )
 
-    assert Vault.calls() == [{:get, context.account.id}]
-    assert_unchanged(context)
+    assert current(c) == writable
+    assert {:ok, both} = Grant.consent(c.workspace.id, writable, "both", :calendar)
+    assert both.write_enabled and both.calendar_enabled
+
+    partial =
+      List.delete(
+        Scopes.list(%{calendar: true, write: true}),
+        "https://www.googleapis.com/auth/calendar.events.readonly"
+      )
+
+    assert {:error, :forbidden} =
+             Grant.consent(c.workspace.id, both, "incomplete", :write, scopes: partial)
+
+    assert current(c) == both
+    assert {:ok, read} = Grant.consent(c.workspace.id, both, "read-only")
+    refute read.calendar_enabled or read.write_enabled
+    assert read.status == :ready
   end
 
-  test "rejected vault replacement never commits account changes or schedules publication",
-       context do
-    for {response, reason} <- [
-          {{:error, :locked}, :locked},
-          {{:private_payload, "synthetic credential"}, :unavailable}
+  test "proof without explicit scope cannot enable writing but rotates a proven reusable token",
+       c do
+    proof = %{access_token: "proof", refresh_token: "replacement"}
+
+    assert {:error, :forbidden} =
+             Grant.consent(c.workspace.id, c.account, nil, :write, proof: proof)
+
+    a = current(c)
+    refute a.write_enabled
+    assert a.generation == c.account.generation
+    assert a.grant_version == c.account.grant_version
+    assert a.credential_version == c.account.credential_version + 1
+    assert Vault.tokens() == %{a.credential_slot => "replacement"}
+    proof = %{access_token: "proof", scopes: Scopes.list(%{write: true, calendar: false})}
+    assert {:ok, upgraded} = Grant.consent(c.workspace.id, a, nil, :write, proof: proof)
+    assert upgraded.write_enabled
+    assert upgraded.credential_slot == a.credential_slot
+    refute upgraded.generation == a.generation
+  end
+
+  test "a rejected distinct staging write does not change the selected grant", c do
+    Vault.mode(:write, {:error, :locked})
+    assert {:error, :locked} = Grant.consent(c.workspace.id, c.account, "replacement")
+    assert :ok = Google.reconcile_grants()
+    assert Vault.tokens() == c.tokens
+    assert current(c) == c.account
+    assert all_enqueued(worker: PollWorker) == c.jobs
+    refute_receive {:mail_changed, _}
+  end
+
+  test "stale, disconnected and nonexistent accounts cannot refresh", c do
+    for a <- [
+          %{c.account | generation: Ash.UUID.generate()},
+          %{c.account | id: Ash.UUID.generate()}
         ] do
-      Vault.reset_calls()
-      Vault.mode(:write, response)
-
-      assert {:error, {:keychain, ^reason}} =
-               Access.accept(context.workspace.id, context.identity, "replacement")
-
-      assert Vault.calls() == [
-               {:get, context.account.id},
-               {:put, context.account.id}
-             ]
-
-      assert_unchanged(context)
+      assert {:error, :unavailable} = health(a)
     end
-  end
 
-  test "stale, disconnected and nonexistent accounts cannot refresh provider tokens", context do
-    stale = %{context.account | generation: Ash.UUID.generate()}
-    unknown = %{context.account | id: Ash.UUID.generate()}
-
-    assert {:error, :unavailable} = Access.access_token(stale)
-    assert {:error, :unavailable} = Access.access_token(unknown)
-
-    Mail.update_account!(
-      context.account,
-      %{status: :disconnected, expected_generation: context.account.generation},
-      actor: @owner
-    )
-
-    assert {:error, :unavailable} = Access.access_token(context.account)
+    assert {:ok, _} = Mail.disconnect(c.account.id, actor: @owner)
+    assert {:error, :unavailable} = health(c.account)
     assert Vault.calls() == []
     assert Monolith.TestMail.calls() == []
   end
 
-  test "missing credentials require reconnection while unreadable credentials remain keychain failures",
-       context do
-    for {response, reason} <- [
-          {{:error, :not_found}, :reconnect},
-          {{:error, :locked}, :keychain},
-          {{:private_payload, "synthetic credential"}, :keychain}
-        ] do
-      Vault.mode(:read, response)
-      assert {:error, ^reason} = Access.access_token(context.account)
-      assert Monolith.TestMail.calls() == []
-      assert_unchanged(context)
+  test "missing selected bytes require reconnection; unreadable bytes do not", c do
+    for value <- [{:error, :locked}, {:private_payload, "synthetic credential"}] do
+      Vault.mode(:read, value)
+      assert {:error, :keychain} = health(c.account)
+      assert current(c).generation == c.account.generation
+    end
+
+    Vault.mode(:read, {:error, :not_found})
+    assert {:error, :reconnect} = health(c.account)
+    assert current(c).status == :reconnect
+    assert Monolith.TestMail.calls() == []
+  end
+
+  for failure <- [:malformed, :exception] do
+    test "#{failure} after exposure cannot leak a bearer or retry the old source", c do
+      case unquote(failure) do
+        :malformed -> Monolith.TestMail.response({:ok, %{access_token: nil}})
+        :exception -> Application.put_env(:monolith, :gmail_provider, RaisingProvider)
+      end
+
+      assert {:error, reason} = health(c.account)
+      assert reason in [:invalid_response, :unavailable]
+      assert current(c).status == :reconnect
+      assert {:error, :unavailable} = health(c.account)
+      assert Vault.tokens() == c.tokens
     end
   end
 
-  test "malformed refresh results and provider exceptions cannot escape as access credentials",
-       context do
-    Monolith.TestMail.response({:private_payload, "synthetic provider secret"})
-    assert {:error, :keychain} = Access.access_token(context.account)
-    assert Vault.tokens() == context.tokens
-
-    Application.put_env(:monolith, :gmail_provider, RaisingProvider)
-    assert {:error, :unavailable} = Access.access_token(context.account)
-    assert_unchanged(context)
+  test "a failed active rotation cannot release the access token or restore old authority", c do
+    Monolith.TestMail.response({:ok, %{access_token: "access", refresh_token: "new-refresh"}})
+    Vault.mode(:write, {:error, :locked})
+    assert {:error, :keychain} = health(c.account)
+    assert Vault.tokens() == c.tokens
+    assert current(c).status == :reconnect
+    Vault.mode(:write, :normal)
+    assert {:error, :unavailable} = health(c.account)
+    assert length(Monolith.TestMail.calls()) == 1
   end
 
-  test "a refresh token rotation must persist before its access token can be released", context do
+  test "explicit narrower grants persist before later omitted scope", c do
+    {:ok, a} = Grant.consent(c.workspace.id, c.account, "writable", :write)
+
     Monolith.TestMail.response(
-      {:ok, %{access_token: "synthetic-access", refresh_token: "rotated-refresh"}}
+      {:ok, %{access_token: "readable", scopes: Scopes.list(%{write: false, calendar: false})}}
     )
 
-    Vault.mode(:write, {:error, :locked})
-
-    assert {:error, :keychain} = Access.access_token(context.account)
-    assert Vault.tokens() == context.tokens
-    assert Mail.get_account!(context.account.id, actor: @owner) == context.account
-
-    Vault.mode(:write, :normal)
-    assert {:ok, "synthetic-access"} = Access.access_token(context.account)
-    assert Vault.tokens()[context.account.id] == "rotated-refresh"
+    assert {:error, :reconnect} = health(a)
+    narrowed = current(c)
+    assert narrowed.status == :ready and not narrowed.write_enabled
+    refute narrowed.grant_version == a.grant_version
+    Monolith.TestMail.response({:ok, %{access_token: "readable"}})
+    assert {:ok, :accessible} = health(narrowed)
+    refute current(c).write_enabled
   end
 
-  defp assert_unchanged(context) do
-    assert Vault.tokens() == context.tokens
-    assert Mail.get_account!(context.account.id, actor: @owner) == context.account
-    assert [%{account_id: id}] = Mail.workspace_accounts!(context.workspace.id, actor: @owner)
-    assert id == context.account.id
-    assert all_enqueued(worker: PollWorker) == context.jobs
-    refute_receive {:mail_changed, _}
-  end
+  defp health(a), do: Google.read(a, :grant_health, @owner)
+  defp current(c), do: Mail.get_account!(c.account.id, actor: @owner)
 end

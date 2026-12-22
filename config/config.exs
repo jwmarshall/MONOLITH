@@ -89,12 +89,14 @@ config :monolith, MonolithWeb.Endpoint,
 
 config :monolith, :scene_confirmation, {MonolithWeb.SceneConfirmation, []}
 config :monolith, :paid_render_provider, Monolith.Integrations.Gemini.Interactions
+config :monolith, :google_client_credentials, Monolith.Google.Credentials
+config :monolith, :gmail_writes_enabled, false
 
 # Lite is Oban's bundled SQLite engine. Only identifiers enter durable job arguments.
 config :monolith, Oban,
   repo: Monolith.Repo,
   engine: Oban.Engines.Lite,
-  queues: [gmail: 1, calendar: 1, gemini: 1, github: 1, oauth: 1, diagnostics: 1],
+  queues: [gmail: 1, gmail_media: 1, calendar: 1, gemini: 1, github: 1, oauth: 1, diagnostics: 1],
   plugins: [
     {Oban.Plugins.Cron,
      crontab: [
@@ -108,6 +110,7 @@ config :monolith, Oban,
   ]
 
 config :phoenix, :filter_parameters, [
+  "reader_return",
   "password",
   "token",
   "secret",

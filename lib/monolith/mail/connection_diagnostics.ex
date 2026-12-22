@@ -84,12 +84,12 @@ defmodule Monolith.Mail.ConnectionDiagnostics do
       "The connection attempt expired or belongs to another session. Start again without restarting the app during consent."
 
   defp hint(:consent),
-    do: "Google consent was not completed. Start again and grant the requested read-only access."
+    do: "Google consent was not completed. Start again to grant the requested access."
 
   defp hint(:code), do: "Start a new connection from MONOLITH; do not reuse a callback URL."
 
   defp hint(:token_exchange),
-    do: "Check the OAuth client ID/secret and restart with dotenvx before trying again."
+    do: "Check the installed Google Desktop client credentials before starting fresh consent."
 
   defp hint(:identity),
     do: "Google identity could not be verified. Check the OpenID and userinfo.email grants."

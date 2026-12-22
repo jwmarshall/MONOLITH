@@ -8,18 +8,15 @@ defmodule Monolith.Google.OAuthProvider do
   discover application policy or callback configuration through orchestration.
   Each provider operation is bounded by one deadline, at most 30 seconds.
 
-  Authorization uses the approved loopback callback, PKCE and Gmail-only consent
-  unless Calendar is explicitly requested. The caller owns state/session binding,
-  one-use authorization codes, durable exchange claims and generation fencing.
-  Token maps are private transient results: expiry is seconds, omitted refresh
-  tokens are absent rather than nil, and scope lists are consent evidence rather
-  than permission to silently widen access. Preserve an existing refresh token
-  only after matching the same immutable Google subject, never an email address.
+  Authorization uses a loopback callback, PKCE and the exact intent's scopes.
+  Onboarding requests read-only mail. Explicit upgrades preserve already enabled
+  optional authority. Scope evidence plus a reusable credential proven for the
+  same immutable Google subject is required for publication.
 
   An exchange error after a durable claim does not prove the code was unconsumed;
   an uncertain exchange requires fresh authorization, not automatic replay.
-  Refresh does not promise refresh-token rotation and is distinct from a rotating
-  token provider's one-shot contract. The application coordinates shared refresh.
+  Refresh can rotate the source; the application serializes it and journals the
+  selected replacement before releasing access.
 
   `revoke/1` returns `:ok` only after provider acknowledgement. Any error leaves
   remote revocation unverified; timeout, transport failure or an invalid response
@@ -58,7 +55,8 @@ defmodule Monolith.Google.OAuthProvider do
           required(:state) => binary(),
           required(:verifier) => binary(),
           required(:redirect_uri) => binary(),
-          optional(:capability) => :gmail | :calendar
+          optional(:capability) => :gmail | :calendar | :write,
+          optional(:requested) => %{write: boolean(), calendar: boolean()}
         }
   @type identity :: %{subject: binary(), email: binary()}
 

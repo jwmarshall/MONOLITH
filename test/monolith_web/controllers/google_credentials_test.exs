@@ -4,7 +4,7 @@ defmodule MonolithWeb.GoogleCredentialsTest do
   import ExUnit.CaptureLog
 
   alias Monolith.{Google, Onboarding, Owner}
-  alias Monolith.Integrations.Google.ClientCredentials
+  alias Monolith.Google.{Credentials, DispatchGate}
   alias Monolith.TestSupport.{OnboardingGoogleTransport, OnboardingKeychain}
   alias MonolithWeb.Plugs.GoogleSetupCredentials
 
@@ -18,7 +18,7 @@ defmodule MonolithWeb.GoogleCredentialsTest do
 
     settings = [
       google_client_keychain: OnboardingKeychain,
-      google_client_credentials: ClientCredentials,
+      google_client_credentials: Credentials,
       gmail_provider: Monolith.Integrations.Google,
       calendar_provider: Monolith.Integrations.Google.Calendar,
       gmail_vault: Monolith.TestMailVault,
@@ -53,7 +53,7 @@ defmodule MonolithWeb.GoogleCredentialsTest do
              assert redirected_to(saved, 303) == "/connections/google?google=saved"
              assert_private(saved)
              assert {:ok, :stored} = Google.client_status(@owner)
-             assert {:ok, %{client_id: @id, client_secret: @secret}} = ClientCredentials.read()
+             assert {:ok, %{client_id: @id, client_secret: @secret}} = Credentials.read()
              assert {:ok, nil} = Onboarding.progress(@owner)
              assert Monolith.Workspaces.list_workspaces!(@owner) == []
            end) == ""
@@ -168,25 +168,39 @@ defmodule MonolithWeb.GoogleCredentialsTest do
     refute_receive {:instrumented, _, _}
   end
 
-  test "locked and native failure paths never disclose submitted or adapter values", %{conn: conn} do
-    observe_requests()
+  for {reason, status} <- [
+        {:locked, :locked},
+        {"synthetic-private-native-diagnostic", :unavailable}
+      ] do
+    @tag reason: reason, status: status
+    test "native #{status} never discloses submitted or adapter values", %{
+      conn: conn,
+      reason: reason,
+      status: status
+    } do
+      observe_requests()
 
-    assert capture_log(fn ->
-             for reason <- [:locked, "synthetic-private-native-diagnostic"] do
+      on_exit(fn ->
+        if DispatchGate.client_recovery_pending?(),
+          do: DispatchGate.barrier(:client, fn -> :ok end)
+      end)
+
+      assert capture_log(fn ->
                OnboardingKeychain.fail(reason)
+               assert {:ok, ^status} = Google.client_status(@owner)
                failed = submit(conn, %{client_id: @id, client_secret: @secret})
                assert redirected_to(failed, 303) == "/connections/google?google=failed"
                assert_private(failed)
                refute inspect(failed.resp_headers) =~ "synthetic-private-native-diagnostic"
                refute failed.resp_body =~ "synthetic-private-native-diagnostic"
-               assert {:ok, status} = Google.client_status(@owner)
-               assert status == if(reason == :locked, do: :locked, else: :unavailable)
-             end
-           end) == ""
+               assert {:ok, :invalid} = Google.client_status(@owner)
+               assert DispatchGate.client_recovery_pending?()
+             end) == ""
 
-    assert OnboardingKeychain.writes() == 0
-    assert OnboardingKeychain.calls() == []
-    refute_receive {:instrumented, _, _}
+      assert OnboardingKeychain.writes() == 0
+      assert OnboardingKeychain.calls() == []
+      refute_receive {:instrumented, _, _}
+    end
   end
 
   test "ordinary GET and HEAD pass through to the owner-protected LiveView route unchanged" do

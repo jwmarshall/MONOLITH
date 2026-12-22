@@ -2,10 +2,10 @@ defmodule Monolith.MailReadTest do
   use Monolith.DataCase, async: false
   use Oban.Testing, repo: Monolith.Repo, engine: Oban.Engines.Lite
   alias Monolith.Caching
-  alias Monolith.Google.Access
   alias Monolith.Mail
   alias Monolith.Mail.{CacheEntry, ReadRequest, ReadWorker, RequestOwners, ViewData}
   alias Monolith.Repo
+  alias Monolith.TestGoogleGrant
   @owner %{role: :local_owner}
 
   setup do
@@ -30,13 +30,42 @@ defmodule Monolith.MailReadTest do
     workspace = Monolith.Workspaces.create_workspace!("Read fixture", actor: @owner)
 
     {:ok, account} =
-      Access.accept(
+      TestGoogleGrant.accept(
         workspace.id,
         %{subject: "read-fixture", email: "read@example.invalid"},
         "private-read-token"
       )
 
     %{workspace: workspace, account: account}
+  end
+
+  test "client replacement joins a post-issuance thread read before its pending request", c do
+    Monolith.TestGoogleWire.install_client()
+    Monolith.TestGoogleWire.env(:gmail_writes_enabled, false)
+    Monolith.TestMail.response({:wait_thread, self()})
+
+    task =
+      Task.async(fn ->
+        Mail.account_thread!(c.account.id, "same-id", %{force: true}, actor: @owner)
+      end)
+
+    assert_receive {:thread_waiting, socket_owner}, 2_000
+
+    assert {:ok, true} =
+             Monolith.Google.save_client_credentials("replacement-client", "replacement-secret",
+               actor: @owner
+             )
+
+    refute Process.alive?(socket_owner)
+    send(socket_owner, :continue)
+    Task.await(task)
+    refute_receive {:thread_transmitted, ^socket_owner, _}
+    Monolith.TestMail.response(:ok)
+    suspended = Mail.get_account!(c.account.id, actor: @owner)
+    assert {:ok, renewed} = TestGoogleGrant.consent(c.workspace.id, suspended, "new-epoch-token")
+
+    assert %{data: %{"messages" => [%{"subject" => "access:new-epoch-token"}]}} =
+             Mail.account_thread!(renewed.id, "same-id", %{force: true}, actor: @owner)
   end
 
   test "worker exit retains view-owned opaque payload with access and generation checks",
@@ -56,12 +85,7 @@ defmodule Monolith.MailReadTest do
 
     assert %{"messages" => [%{"subject" => "access:private-read-token"}]} = ViewData.get(ref)
 
-    {:ok, _} =
-      Access.accept(
-        context.workspace.id,
-        %{subject: context.account.subject, email: context.account.email},
-        "replacement"
-      )
+    {:ok, _} = TestGoogleGrant.consent(context.workspace.id, context.account, "replacement")
 
     assert ViewData.get(ref) == nil
     assert %{state: :expired} = Mail.read_status!(id, actor: @owner)
@@ -90,7 +114,8 @@ defmodule Monolith.MailReadTest do
       worker =
         spawn(fn -> send(observer, {:finished, perform_job(ReadWorker, %{operation_id: id})}) end)
 
-      assert_receive {:provider_waiting, ^worker}, 2_000
+      assert_receive {:provider_waiting, provider}, 2_000
+      refute provider == worker
 
       case boundary do
         :persisted_expiry ->
@@ -106,7 +131,7 @@ defmodule Monolith.MailReadTest do
           Caching.save_preferences!(:gmail, 3, 1, actor: @owner)
       end
 
-      send(worker, :continue)
+      send(provider, :continue)
       assert_receive {:finished, :ok}, 2_000
       assert %{state: :complete, result: {:ok, result}} = Mail.read_status!(id, actor: @owner)
       assert result.error == :unavailable
@@ -143,12 +168,46 @@ defmodule Monolith.MailReadTest do
     worker =
       spawn(fn -> send(observer, {:finished, perform_job(ReadWorker, %{operation_id: id})}) end)
 
-    assert_receive {:thread_waiting, ^worker}, 2_000
-    assert {:ok, true} = Mail.unlink(context.workspace.id, context.account.id, actor: @owner)
-    send(worker, :continue)
+    assert_receive {:thread_waiting, provider}, 2_000
+    refute provider == worker
+    monitor = Process.monitor(provider)
+    member = Mail.find_membership!(context.workspace.id, context.account.id, actor: @owner)
+
+    assert {:ok, true} =
+             Mail.unlink(context.workspace.id, context.account.id, member.id, actor: @owner)
+
+    assert_receive {:DOWN, ^monitor, :process, ^provider, :killed}, 2_000
     assert_receive {:finished, :ok}, 2_000
     assert %{state: :expired} = Mail.read_status!(id, actor: @owner)
     assert RequestOwners.result(id) == nil
+  end
+
+  test "a stale search cannot enter the queue or replace a current read", context do
+    %{workspace: %{id: ws}, account: %{id: account, generation: generation}} = context
+    original = Mail.find_membership!(ws, account, actor: @owner)
+    assert Mail.unlink!(ws, account, original.id, actor: @owner)
+    assert Mail.link!(ws, account, actor: @owner)
+    replacement = Mail.find_membership!(ws, account, actor: @owner)
+    refute original.id == replacement.id
+    current = request(context, :page, %{membership_id: replacement.id, generation: generation})
+
+    for {member, gen} <- [{original.id, generation}, {replacement.id, Ash.UUID.generate()}] do
+      args = %{
+        owner: self(),
+        kind: :page,
+        account_id: account,
+        workspace_id: ws,
+        membership_id: member,
+        generation: gen,
+        query: "old reader search"
+      }
+
+      assert {:error, _} = Mail.request_read(args, actor: @owner)
+    end
+
+    assert [%{args: %{"operation_id" => ^current}}] = all_enqueued(worker: ReadWorker)
+    assert %{state: :pending} = Mail.read_status!(current, actor: @owner)
+    assert Monolith.TestMail.calls() == []
   end
 
   test "rapid search supersedes pending work and doesn't persist private inputs in jobs",
@@ -203,7 +262,8 @@ defmodule Monolith.MailReadTest do
 
   test "global credential checks admit an omitted workspace and retain the generation fence",
        %{account: account, workspace: workspace} do
-    assert {:ok, true} = Mail.unlink(workspace.id, account.id, actor: @owner)
+    member = Mail.find_membership!(workspace.id, account.id, actor: @owner)
+    assert {:ok, true} = Mail.unlink(workspace.id, account.id, member.id, actor: @owner)
     before = Mail.get_account!(account.id, actor: @owner)
 
     args = %{
@@ -234,7 +294,8 @@ defmodule Monolith.MailReadTest do
 
   test "global thread reads retain opaque view content only for the accepted generation",
        %{account: account, workspace: workspace} = context do
-    assert {:ok, true} = Mail.unlink(workspace.id, account.id, actor: @owner)
+    member = Mail.find_membership!(workspace.id, account.id, actor: @owner)
+    assert {:ok, true} = Mail.unlink(workspace.id, account.id, member.id, actor: @owner)
     id = request(context, :thread, %{workspace_id: nil, thread_id: "same-id", force: true})
     assert :ok = perform_job(ReadWorker, %{operation_id: id})
 
@@ -248,11 +309,7 @@ defmodule Monolith.MailReadTest do
     assert Ash.get!(ReadRequest, id, actor: @owner).input == %{}
 
     assert {:ok, replacement} =
-             Access.accept(
-               workspace.id,
-               %{subject: account.subject, email: account.email},
-               "replacement-global-thread-token"
-             )
+             TestGoogleGrant.consent(workspace.id, account, "replacement-global-thread-token")
 
     refute replacement.generation == account.generation
     assert ViewData.get(ref) == nil
@@ -296,14 +353,15 @@ defmodule Monolith.MailReadTest do
         send(observer, {:expired_read_finished, perform_job(ReadWorker, %{operation_id: id})})
       end)
 
-    assert_receive {:thread_waiting, ^worker}, 2_000
+    assert_receive {:thread_waiting, provider}, 2_000
+    refute provider == worker
 
     Repo.query!(
       "UPDATE mail_read_requests SET expires_at = '2000-01-01 00:00:00.000000' WHERE id = ?",
       [id]
     )
 
-    send(worker, :continue)
+    send(provider, :continue)
     assert_receive {:expired_read_finished, :ok}, 2_000
     assert %{state: :expired} = Mail.read_status!(id, actor: @owner)
     assert RequestOwners.result(id) == nil
@@ -416,18 +474,12 @@ defmodule Monolith.MailReadTest do
 
     handler = {__MODULE__, make_ref()}
 
-    events =
-      for span <- [:action, :update],
-          do: [:ash, Ash.Domain.Info.short_name(Mail), span, :stop]
-
-    short_name = Ash.Resource.Info.short_name(ReadRequest)
-
     :ok =
-      :telemetry.attach_many(
+      :telemetry.attach(
         handler,
-        events,
+        [:monolith, :mail, :read, :committed],
         &__MODULE__.pause_read_completion/4,
-        {worker, observer, short_name}
+        {worker, observer}
       )
 
     try do
@@ -608,9 +660,8 @@ defmodule Monolith.MailReadTest do
   end
 
   @doc false
-  def pause_read_completion(_event, _measurements, metadata, {worker, observer, short_name}) do
-    if self() == worker and metadata[:action] == :settle and
-         metadata[:resource_short_name] == short_name do
+  def pause_read_completion(_event, _measurements, _metadata, {worker, observer}) do
+    if self() == worker do
       send(observer, {:read_completion_written, worker})
 
       receive do

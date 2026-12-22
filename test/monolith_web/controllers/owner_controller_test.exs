@@ -13,6 +13,35 @@ defmodule MonolithWeb.OwnerControllerTest do
     %{conn: %{conn | host: "localhost", remote_ip: {127, 0, 0, client}}}
   end
 
+  for phase <- [:before, :during] do
+    @phase phase
+    test "browser rotation joins the old socket #{@phase} the final PUT", %{conn: conn} do
+      alias Monolith.TestGoogleWire, as: Wire
+      configure()
+      Wire.install()
+      old = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+      Owner.issue_session!(Owner.Actions.digest(old), DateTime.add(DateTime.utc_now(), 60),
+        actor: %{role: :owner_auth_service}
+      )
+
+      {account, scope} = Wire.linked(Owner.Actions.digest(old))
+      wire = Wire.pending_send(scope, @phase)
+      conn = conn |> init_test_session(%{owner_session_token: old}) |> post_password(@password)
+      assert redirected_to(conn) == "/"
+      Wire.assert_joined(wire)
+      assert {:error, _} = Owner.verify_session(old)
+      new = get_session(conn, :owner_session_token)
+      assert {:ok, _} = Owner.verify_session(new)
+
+      assert {:ok, :accessible} =
+               Monolith.Google.read(account, :grant_health, %{
+                 role: :local_owner,
+                 session_digest: Owner.Actions.digest(new)
+               })
+    end
+  end
+
   test "password form uses POST, CSRF, and no signup or identity field", %{conn: conn} do
     configure()
     document = conn |> get("/unlock") |> html_response(200) |> LazyHTML.from_document()

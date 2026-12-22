@@ -26,6 +26,8 @@ defmodule Monolith.Mail.WorkspaceAccount do
     # Local-owner connection overview; never reads cached messages or credentials.
     read :directory
 
+    read :by_id
+
     read :for_account do
       argument :account_id, :uuid, allow_nil?: false
       filter expr(account_id == ^arg(:account_id))
@@ -38,7 +40,15 @@ defmodule Monolith.Mail.WorkspaceAccount do
       upsert_fields []
     end
 
-    destroy :detach
+    destroy :detach do
+      require_atomic? false
+
+      change fn changeset, _ ->
+        Ash.Changeset.around_transaction(changeset, fn changeset, destroy ->
+          Monolith.Google.barrier({:membership, changeset.data.id}, fn -> destroy.(changeset) end)
+        end)
+      end
+    end
   end
 
   policies do

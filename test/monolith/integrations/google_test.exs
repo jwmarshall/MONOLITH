@@ -2,6 +2,7 @@ defmodule Monolith.Integrations.GoogleTest do
   use ExUnit.Case, async: false
   import ExUnit.CaptureLog
 
+  alias Monolith.Google.Scopes
   alias Monolith.Integrations.Google
 
   defmodule FakeTransport do
@@ -101,7 +102,7 @@ defmodule Monolith.Integrations.GoogleTest do
              Google.authorization_url(Map.put(params, :capability, :unknown))
   end
 
-  test "token scope evidence survives exchange and refresh without accepting wider Calendar grants" do
+  test "token endpoint preserves exact evidence without granting unsolicited authority" do
     scope =
       "openid email https://www.googleapis.com/auth/gmail.readonly " <>
         "https://www.googleapis.com/auth/calendar.calendarlist.readonly " <>
@@ -112,11 +113,12 @@ defmodule Monolith.Integrations.GoogleTest do
     end)
 
     assert {:ok, tokens} = Google.exchange_code("fake-code", @verifier, @redirect)
-    assert Google.calendar_authorized?(tokens)
+    calendar = %{write: false, calendar: true}
+    assert Scopes.covers?(tokens, calendar)
     assert {:ok, refreshed} = Google.refresh(@refresh)
     assert refreshed.scopes == String.split(scope)
-    refute Google.calendar_authorized?(%{})
-    refute Google.calendar_authorized?(%{scopes: tl(tl(tl(String.split(scope))))})
+    refute Scopes.covers?(%{}, calendar)
+    refute Scopes.covers?(%{scopes: Enum.drop(String.split(scope), 3)}, calendar)
 
     for extra <- [
           "https://www.googleapis.com/auth/calendar",
@@ -131,7 +133,9 @@ defmodule Monolith.Integrations.GoogleTest do
         })
       end)
 
-      assert {:error, :invalid_response} = Google.refresh(@refresh)
+      assert {:ok, evidence} = Google.refresh(@refresh)
+      assert extra in evidence.scopes
+      refute Scopes.covers?(evidence, %{write: true, calendar: true})
     end
   end
 
@@ -204,7 +208,7 @@ defmodule Monolith.Integrations.GoogleTest do
              Google.exchange_code("fake-code", @verifier, @redirect)
   end
 
-  test "refresh permits omitted rotated refresh token and rejects excess scopes" do
+  test "refresh permits omitted rotated refresh token and does not interpret excess scopes" do
     configure(fn req ->
       assert URI.decode_query(req.body)["refresh_token"] == @refresh
 
@@ -227,7 +231,8 @@ defmodule Monolith.Integrations.GoogleTest do
       })
     end)
 
-    assert {:error, :invalid_response} = Google.refresh(@refresh)
+    assert {:ok, evidence} = Google.refresh(@refresh)
+    refute Scopes.covers?(evidence, %{write: true, calendar: false})
   end
 
   test "returned scope must include readonly Gmail, accepting Google's canonical email scope" do
@@ -236,7 +241,8 @@ defmodule Monolith.Integrations.GoogleTest do
         json(%{access_token: @access, expires_in: 3600, token_type: "Bearer", scope: scope})
       end)
 
-      assert {:error, :invalid_response} = Google.exchange_code("fake-code", @verifier, @redirect)
+      assert {:ok, evidence} = Google.exchange_code("fake-code", @verifier, @redirect)
+      refute Scopes.covers?(evidence, %{write: false, calendar: false})
     end
 
     configure(fn _ ->

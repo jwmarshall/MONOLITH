@@ -16,7 +16,7 @@ defmodule MonolithWeb.ConnectionComponents do
         <span class="connection-provider-register">Per Google account</span>
         <span class="connection-provider-copy">
           <span class="connection-provider-name">Gmail</span>
-          <span class="mail-muted">Read-only mail connections and workspace memberships.</span>
+          <span class="mail-muted">Mail access and workspace memberships, account by account.</span>
         </span>
       </.link>
       <.link id="open-connection-calendar" patch="/connections/calendar" class="connection-provider">
@@ -86,8 +86,8 @@ defmodule MonolithWeb.ConnectionComponents do
                 Check Keychain checks local readability, not Google permissions.
               </p>
               <p>
-                Replacing settings does not disconnect accounts or change their grants.
-                Switching Google Cloud clients may require those accounts to reconnect.
+                Replacing settings can require accounts to reconnect. Optional Gmail
+                actions need fresh consent for the replacement client.
                 Gmail and Calendar each need explicit consent. Gemini uses a separate API key.
               </p>
             </div>
@@ -99,12 +99,15 @@ defmodule MonolithWeb.ConnectionComponents do
             are separate. Each unread total belongs to one account’s inbox conversations.
           </p>
           <details phx-mounted={JS.ignore_attributes("open")}>
-            <summary>Read-only access and workspaces</summary>
+            <summary>Gmail access and workspaces</summary>
             <div class="provider-context-copy">
               <p>
                 Connect an account with explicit read-only Gmail consent and choose its
                 receiving workspace. Reuse that connection in other workspaces without
                 combining inboxes or requesting consent again.
+                Where available, enable sending, drafts and filing separately for that
+                exact account. The grant applies to Home and its connected workspaces.
+                Declining leaves its reading and Calendar permissions alone.
               </p>
               <p>
                 Reading mail here does not mark it as read in Gmail. Removing an account
@@ -131,7 +134,7 @@ defmodule MonolithWeb.ConnectionComponents do
               </p>
               <p>
                 Native storage access failures can lock the application. After a Gmail reconnect,
-                enable Calendar again if needed.
+                enable Calendar and optional Gmail actions separately if needed.
               </p>
             </div>
           </details>

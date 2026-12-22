@@ -56,6 +56,7 @@ end
 
 defmodule Monolith.TestGoogle do
   @moduledoc false
+  alias Monolith.Google.Scopes
   @behaviour Monolith.Mail.Provider
   @behaviour Monolith.Google.OAuthProvider
   @impl true
@@ -64,7 +65,7 @@ defmodule Monolith.TestGoogle do
 
     case Monolith.TestMail.result() do
       :ok ->
-        {:ok, %{access_token: "access:" <> token, expires_in: 3600}}
+        {:ok, %{access_token: "access:" <> token, expires_in: 3600, scopes: scopes()}}
 
       {:wait_thread, _} ->
         {:ok, %{access_token: "access:" <> token, expires_in: 3600}}
@@ -144,7 +145,7 @@ defmodule Monolith.TestGoogle do
         send(pid, {:thread_waiting, self()})
 
         receive do
-          :continue -> :ok
+          :continue -> send(pid, {:thread_transmitted, self(), id})
         end
 
       _ ->
@@ -205,9 +206,18 @@ defmodule Monolith.TestGoogle do
 
   @impl true
   def exchange_code("fake-code", _verifier, _redirect),
-    do: {:ok, %{access_token: "new-access", refresh_token: "new-refresh", expires_in: 3600}}
+    do:
+      {:ok,
+       %{
+         access_token: "new-access",
+         refresh_token: "new-refresh",
+         expires_in: 3600,
+         scopes: scopes()
+       }}
 
   def exchange_code(_, _, _), do: {:error, :provider_error}
   @impl true
   def identity("new-access"), do: {:ok, %{subject: "new-subject", email: "new@example.invalid"}}
+
+  defp scopes, do: Scopes.list(%{calendar: true, write: false})
 end

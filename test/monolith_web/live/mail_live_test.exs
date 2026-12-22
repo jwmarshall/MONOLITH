@@ -1,5 +1,4 @@
 defmodule MonolithWeb.MailLiveTest do
-  # Exercise the delegated callbacks without HomeLive wiring, live Google, or Keychain.
   use MonolithWeb.ConnCase, async: false
   use Oban.Testing, repo: Monolith.Repo, engine: Oban.Engines.Lite
 
@@ -8,38 +7,29 @@ defmodule MonolithWeb.MailLiveTest do
 
   alias Monolith.Mail
   alias Monolith.Mail.{CacheEntry, DisconnectWorker, PollWorker, ReadWorker, ViewData}
+  alias Monolith.TestSupport.OAuthJobs
   alias MonolithWeb.{HomeMail, MailComponents}
-
-  defmodule Harness do
-    @moduledoc false
-    use MonolithWeb, :live_view
-
-    @impl true
-    def mount(_, %{"workspace_id" => id}, socket) do
-      workspace = Monolith.Workspaces.get_workspace!(id, actor: %{role: :local_owner})
-      socket = Phoenix.Component.assign(socket, :workspace, workspace)
-      {:ok, socket |> HomeMail.init() |> HomeMail.open_workspace(workspace)}
-    end
-
-    @impl true
-    def handle_event(event, params, socket), do: HomeMail.handle_event(event, params, socket)
-    @impl true
-    def handle_info(message, socket), do: HomeMail.handle_info(message, socket)
-    @impl true
-    def render(assigns), do: ~H"<MailComponents.panel mail={@mail} workspace={@workspace} />"
-  end
-
-  defmodule FakeVault do
-    @moduledoc false
-    def get(_), do: {:ok, "fake-refresh"}
-    def put(_, _), do: :ok
-    def delete(_), do: :ok
-  end
 
   defmodule FakeProvider do
     @moduledoc false
+    alias Monolith.Google.Scopes
+
+    defdelegate authorization_url(params), to: Monolith.TestGoogle
+    def exchange_code("reader-grant-code", _, _), do: {:ok, write_tokens()}
+    def identity("fake-access"), do: {:ok, %{subject: "fake-first", email: "first@example.test"}}
+
     @spec refresh(binary()) :: {:ok, Monolith.Google.OAuthProvider.tokens()}
     def refresh("fake-refresh"), do: {:ok, %{access_token: "fake-access", expires_in: 3600}}
+    def refresh("reader-write-refresh"), do: {:ok, write_tokens()}
+
+    defp write_tokens do
+      %{
+        access_token: "fake-access",
+        refresh_token: "reader-write-refresh",
+        expires_in: 3600,
+        scopes: Scopes.list(%{write: true, calendar: false})
+      }
+    end
 
     @spec inbox(binary(), Monolith.Mail.Provider.page_token()) ::
             {:ok, Monolith.Mail.Provider.page()}
@@ -48,7 +38,8 @@ defmodule MonolithWeb.MailLiveTest do
 
     @spec search(binary(), binary(), Monolith.Mail.Provider.page_token()) ::
             {:ok, Monolith.Mail.Provider.page()}
-    def search("fake-access", "everywhere", _), do: page("Account-wide match")
+    def search("fake-access", "everywhere", nil), do: page("Account-wide match")
+    def search("fake-access", "everywhere", "next"), do: page("Second search page")
 
     @spec thread(binary(), binary()) :: {:ok, Monolith.Mail.Provider.thread()}
     def thread("fake-access", "t1") do
@@ -58,6 +49,7 @@ defmodule MonolithWeb.MailLiveTest do
          messages: [
            %{
              id: "m1",
+             draft: false,
              subject: "Private conversation subject",
              from: "sender@example.test",
              to: "first@example.test",
@@ -101,7 +93,7 @@ defmodule MonolithWeb.MailLiveTest do
 
   defmodule FailedCleanupVault do
     @moduledoc false
-    defdelegate get(id), to: FakeVault
+    defdelegate get(slot), to: Monolith.TestMailVault
     def delete(_id), do: {:error, :unavailable}
   end
 
@@ -112,11 +104,12 @@ defmodule MonolithWeb.MailLiveTest do
 
   @owner %{role: :local_owner}
 
-  setup do
+  setup %{conn: conn} do
+    {:ok, _} = Monolith.TestMail.start()
     previous_provider = Application.fetch_env(:monolith, :gmail_provider)
     previous_vault = Application.fetch_env(:monolith, :gmail_vault)
     Application.put_env(:monolith, :gmail_provider, FakeProvider)
-    Application.put_env(:monolith, :gmail_vault, FakeVault)
+    Application.put_env(:monolith, :gmail_vault, Monolith.TestMailVault)
 
     on_exit(fn ->
       restore(:gmail_provider, previous_provider)
@@ -129,16 +122,152 @@ defmodule MonolithWeb.MailLiveTest do
     second = account("second")
     assert {:ok, true} = Mail.link(workspace.id, first.id, actor: @owner)
     assert {:ok, true} = Mail.link(workspace.id, second.id, actor: @owner)
-    socket = HomeMail.init(%Phoenix.LiveView.Socket{assigns: %{__changed__: %{}}})
+    conn = authenticate_owner(conn)
+    token = get_session(conn, :owner_session_token)
+    {:ok, %{digest: digest}} = Monolith.Owner.verify_session(token)
+    actor = %{role: :local_owner, session_digest: digest}
+
+    socket =
+      HomeMail.init(%Phoenix.LiveView.Socket{assigns: %{__changed__: %{}, current_actor: actor}})
+
     socket = HomeMail.open_workspace(socket, workspace)
 
     %{
+      conn: conn,
+      token: token,
       workspace: workspace,
       other_workspace: other_workspace,
       first: first,
       second: second,
       socket: socket
     }
+  end
+
+  test "consent carries only the authenticated original thread, never its search, method or body",
+       ctx do
+    old = Application.fetch_env(:monolith, :gmail_writes_enabled)
+    Application.put_env(:monolith, :gmail_writes_enabled, true)
+    on_exit(fn -> restore(:gmail_writes_enabled, old) end)
+
+    socket =
+      select(ctx.socket, ctx.first.id) |> change(%{thread_id: "t1", query: "private search"})
+
+    before = panel(socket, ctx.workspace) |> LazyHTML.from_fragment()
+    assert LazyHTML.query(before, "input[name=reader_return]") |> LazyHTML.to_tree() == []
+    socket = socket |> pending(ctx.first.id, %{kind: :thread, thread_id: "t1"}) |> settle()
+    doc = panel(socket, ctx.workspace) |> LazyHTML.from_fragment()
+    [sealed] = LazyHTML.query(doc, "input[name=reader_return]") |> LazyHTML.attribute("value")
+
+    assert {:ok, destination} =
+             Phoenix.Token.decrypt(MonolithWeb.Endpoint, "gmail-reader-return-v1", sealed,
+               max_age: 60
+             )
+
+    assert is_binary(destination.result_ref)
+    refute inspect(destination) =~ "private search"
+
+    assert Map.delete(destination, :result_ref) == %{
+             session_digest: :crypto.hash(:sha256, ctx.token),
+             account_id: ctx.first.id,
+             generation: ctx.first.generation,
+             origin: :workspace,
+             workspace_id: ctx.workspace.id,
+             membership_id: socket.assigns.mail.membership_instances[ctx.first.id],
+             thread_id: "t1"
+           }
+  end
+
+  test "declining consent from a paginated search returns to the same reader and result page",
+       ctx do
+    {returned, base} = consent_from_search(ctx, %{error: "access_denied"}) |> land_reader()
+    assert has_element?(returned, "form.mail-grant-form button", "Enable Gmail actions")
+    refute has_element?(returned, "[data-filing], [data-mail-compose]")
+
+    assert render(returned) =~
+             "Gmail actions were not enabled. You can keep reading this account."
+
+    returned
+    |> element("#mail-back[href='#{base}?q=everywhere&page_token=next']")
+    |> render_click()
+
+    assert complete(returned) =~ "Second search page"
+    assert has_element?(returned, ".mail-search input[type=search][value=everywhere]")
+  end
+
+  test "accepting reader consent enables the bound controls without sending or opening a draft",
+       ctx do
+    {returned, base} = consent_from_search(ctx, %{code: "reader-grant-code"}) |> land_reader()
+    assert render(returned) =~ "Gmail actions are available for this account."
+    refute has_element?(returned, "form.mail-grant-form")
+
+    assert has_element?(
+             returned,
+             "#mail-message-m1 button[data-mail-compose=reply]:not([disabled])"
+           )
+
+    assert has_element?(returned, "[phx-hook=MailEditor] [data-editor-panel][hidden]")
+    assert has_element?(returned, "#mail-draft-chooser", "No linked draft is available here.")
+    assert [] == all_enqueued(worker: Monolith.Mail.MediaWorker)
+    assert has_element?(returned, "#mail-back[href='#{base}?q=everywhere&page_token=next']")
+  end
+
+  test "replaced membership between OAuth redirect and browser landing cannot restore the private result",
+       ctx do
+    {callback, destination, _base} = consent_from_search(ctx, %{error: "access_denied"})
+    replace_membership(ctx)
+    {:ok, denied, _} = live(recycle(callback), destination)
+    html = render(denied)
+    refute html =~ "Private conversation subject"
+    refute has_element?(denied, ".mail-search input[value=everywhere], a[href*='q=everywhere']")
+    refute has_element?(denied, "#mail-back, [phx-hook=MailEditor]")
+    assert [] == all_enqueued(worker: ReadWorker)
+  end
+
+  defp consent_from_search(ctx, callback_params) do
+    Monolith.TestGoogleWire.env(:gmail_writes_enabled, true)
+    base = "/workspaces/#{ctx.workspace.id}/accounts/#{ctx.first.id}/mail"
+    {:ok, reader, _} = live(ctx.conn, base)
+    complete(reader)
+    reader |> form(".mail-search", mail_search: %{query: "everywhere"}) |> render_submit()
+    assert complete(reader) =~ "Account-wide match"
+    reader |> element(".mail-pagination a", "Next page") |> render_click()
+    assert complete(reader) =~ "Second search page"
+    reader |> element("#mail-thread-t1") |> render_click()
+    assert complete(reader) =~ "Private conversation subject"
+
+    grant = reader |> element("form.mail-grant-form") |> render() |> LazyHTML.from_fragment()
+    [action] = grant |> LazyHTML.query("form[method=post]") |> LazyHTML.attribute("action")
+
+    params =
+      Map.new(LazyHTML.query(grant, "input[name]"), fn input ->
+        [name] = LazyHTML.attribute(input, "name")
+        [value] = LazyHTML.attribute(input, "value")
+        {name, value}
+      end)
+
+    authorization = ctx.conn |> post(action, params) |> redirected_to(303) |> URI.parse()
+    assert authorization.host == "accounts.google.com"
+    assert %{"state" => state} = query = URI.decode_query(authorization.query)
+    assert Map.keys(query) == ["state"]
+
+    callback =
+      OAuthJobs.get(
+        ctx.conn,
+        "/oauth/google/callback?" <> URI.encode_query(Map.put(callback_params, :state, state))
+      )
+
+    destination = redirected_to(callback, 303)
+    assert %URI{path: "/connections/gmail", query: encoded} = URI.parse(destination)
+    assert [{"reader_return", ref}] = URI.query_decoder(encoded) |> Enum.to_list()
+    assert {:ok, ^ref} = Ecto.UUID.cast(ref)
+    {callback, destination, base}
+  end
+
+  defp land_reader({callback, destination, base}) do
+    {:ok, returned, _} = live(recycle(callback), destination)
+    assert has_element?(returned, "#mail-back[href='#{base}?q=everywhere&page_token=next']")
+    assert complete(returned) =~ "Private conversation subject"
+    {returned, base}
   end
 
   test "landing lists attached accounts separately and uses CSRF-protected POST connect",
@@ -207,7 +336,11 @@ defmodule MonolithWeb.MailLiveTest do
   test "completion rechecks membership, discarding results detached while in flight", context do
     socket = pending(context.socket, context.first.id)
     operation = socket.assigns.mail.task
-    assert {:ok, true} = Mail.unlink(context.workspace.id, context.first.id, actor: @owner)
+    membership = socket.assigns.mail.membership_instances[context.first.id]
+
+    assert {:ok, true} =
+             Mail.unlink(context.workspace.id, context.first.id, membership, actor: @owner)
+
     assert :ok = perform_job(ReadWorker, %{operation_id: operation})
     assert {:noreply, socket} = HomeMail.handle_info({:mail_changed, context.first.id}, socket)
     assert {:noreply, socket} = HomeMail.handle_info({:mail_operation, operation}, socket)
@@ -219,15 +352,8 @@ defmodule MonolithWeb.MailLiveTest do
   test "an operation from an old connection generation cannot publish a conversation", context do
     socket = pending(context.socket, context.first.id)
 
-    Mail.save_connection!(
-      %{
-        id: context.first.id,
-        subject: context.first.subject,
-        email: context.first.email,
-        generation: Ash.UUID.generate()
-      },
-      actor: @owner
-    )
+    assert {:ok, _} =
+             Monolith.TestGoogleGrant.consent(context.workspace.id, context.first, "fake-refresh")
 
     socket = settle(socket)
     assert socket.assigns.mail.error == :unavailable
@@ -332,6 +458,122 @@ defmodule MonolithWeb.MailLiveTest do
     assert socket.assigns.mail.data_loaded
   end
 
+  test "read-only filters never imply consent and star state is not guessed", ctx do
+    socket = select(ctx.socket, ctx.first.id)
+    inbox = panel(socket, ctx.workspace)
+    assert inbox =~ "is%3Astarred"
+    assert inbox =~ "is%3Aimportant"
+    refute inbox =~ "data-filing="
+
+    ref =
+      ViewData.put(%{
+        "id" => "t1",
+        "importance" => "unknown",
+        "messages" => [
+          %{"id" => "older", "draft" => false, "starred" => nil},
+          %{"id" => "draft", "draft" => true, "starred" => true}
+        ]
+      })
+
+    html =
+      socket
+      |> change(%{thread_id: "t1", data_loaded: true, data_ref: ref})
+      |> panel(ctx.workspace)
+
+    assert html =~ "Star unknown"
+    assert html =~ "Unknown"
+    refute html =~ "data-mail-compose="
+    refute html =~ "data-filing="
+
+    assert [] ==
+             html
+             |> LazyHTML.from_fragment()
+             |> LazyHTML.query(".mail-message-row:last-of-type .mail-message-star")
+             |> LazyHTML.to_tree()
+  end
+
+  test "reader renders explicit conversation effects and only the eligible selected source",
+       ctx do
+    old = Application.fetch_env(:monolith, :gmail_writes_enabled)
+    Application.put_env(:monolith, :gmail_writes_enabled, true)
+    on_exit(fn -> restore(:gmail_writes_enabled, old) end)
+    socket = select(ctx.socket, ctx.first.id)
+
+    accounts =
+      Enum.map(socket.assigns.mail.accounts, fn
+        %{id: id} = row when id == ctx.first.id -> Map.put(row, :write_enabled, true)
+        row -> row
+      end)
+
+    ref =
+      ViewData.put(%{
+        "importance" => "mixed",
+        "messages" => [
+          %{"id" => "first", "draft" => false, "starred" => true},
+          %{"id" => "second", "draft" => false, "starred" => false},
+          %{"id" => "uncertain"}
+        ]
+      })
+
+    socket =
+      change(socket, %{
+        accounts: accounts,
+        thread_id: "thread",
+        data_loaded: true,
+        data_ref: ref,
+        binding: Ash.UUID.generate(),
+        binding_ready: true
+      })
+
+    doc = panel(socket, ctx.workspace) |> LazyHTML.from_fragment()
+
+    for selector <- [
+          "[data-filing=important][data-desired=true]",
+          "[data-filing=important][data-desired=false]",
+          "[data-filing=star][data-source=first][data-desired=false]",
+          "[data-filing=star][data-source=second][data-desired=true]",
+          "#mail-message-first [data-mail-compose=reply_all][data-source=first]",
+          "#mail-message-second [data-mail-compose=forward][data-source=second]"
+        ],
+        do: assert(LazyHTML.query(doc, selector) |> LazyHTML.to_tree() != [])
+
+    assert [] == LazyHTML.query(doc, "[data-source=uncertain]") |> LazyHTML.to_tree()
+
+    assert [] ==
+             LazyHTML.query(doc, "[data-filing][phx-click], [data-label-search][phx-change]")
+             |> LazyHTML.to_tree()
+
+    only_draft =
+      ViewData.put(%{
+        "importance" => "not_applicable",
+        "messages" => [%{"id" => "draft", "draft" => true}]
+      })
+
+    draft_doc =
+      socket
+      |> change(%{data_ref: only_draft})
+      |> panel(ctx.workspace)
+      |> LazyHTML.from_fragment()
+
+    assert LazyHTML.query(draft_doc, "#mail-filing-unavailable") |> LazyHTML.text() =~
+             "no non-draft message"
+
+    assert LazyHTML.query(
+             draft_doc,
+             "[aria-describedby=mail-filing-unavailable] [data-filing=labels][disabled]"
+           )
+           |> LazyHTML.to_tree() != []
+
+    assert {:noreply, unchanged} =
+             HomeMail.handle_event(
+               "mail:draft_location",
+               %{"link_id" => Ash.UUID.generate()},
+               socket
+             )
+
+    refute unchanged.assigns.mail.resume_link
+  end
+
   test "conversation text is escaped, without remote links, images or raw HTML", context do
     socket = select(context.socket, context.first.id)
 
@@ -421,14 +663,20 @@ defmodule MonolithWeb.MailLiveTest do
     assert LazyHTML.query(document, ".mail-attachment img, .mail-attachment [src]")
            |> LazyHTML.to_tree() == []
 
-    assert LazyHTML.query(
-             document,
-             ".mail-attachment a[href$='photo-1'][target='_blank'][rel='noopener noreferrer']"
-           )
-           |> LazyHTML.text() =~ "Preview image"
+    membership = socket.assigns.mail.membership_instances[context.first.id]
+    scope = %{"membership" => membership, "workspace" => context.workspace.id}
 
-    assert LazyHTML.query(document, ".mail-attachment a[href*='photo-1?download=1']")
-           |> LazyHTML.text() == "Download"
+    preview =
+      LazyHTML.query(document, ".mail-attachment a[target='_blank'][rel='noopener noreferrer']")
+
+    download = LazyHTML.query(document, ".mail-attachment a[download]")
+
+    for {link, query} <- [{preview, scope}, {download, Map.put(scope, "download", "1")}] do
+      [href] = LazyHTML.attribute(link, "href")
+      uri = URI.parse(href)
+      assert String.ends_with?(uri.path, "/photo-1")
+      assert URI.decode_query(uri.query) == query
+    end
 
     assert LazyHTML.query(document, "#mail-threads, script, .mail-message-text a")
            |> LazyHTML.to_tree() == []
@@ -442,8 +690,10 @@ defmodule MonolithWeb.MailLiveTest do
     socket = select(context.socket, context.first.id)
     initial_key = socket.assigns.mail.list_key
 
+    form = search_form(panel(socket, context.workspace), "everywhere")
+
     {:noreply, socket} =
-      HomeMail.handle_event("mail:search", %{"mail_search" => %{"query" => "everywhere"}}, socket)
+      HomeMail.handle_event("mail:search", %{"mail_search" => form}, socket)
 
     refute socket.assigns.mail.list_key == initial_key
 
@@ -459,6 +709,22 @@ defmodule MonolithWeb.MailLiveTest do
     assert socket.assigns.mail.list_key == page_key
     assert socket.assigns.mail.thread_id == "t1"
     assert ViewData.get(ref) == nil
+
+    # Traversing to a privacy-safe draft URL in this tab still keeps its prior
+    # list, even while the opaque locator awaits authorization.
+    socket =
+      HomeMail.navigate(socket, %{
+        account_id: context.first.id,
+        workspace_id: context.workspace.id,
+        thread_id: "t1",
+        draft: Ash.UUID.generate(),
+        draft_membership: socket.assigns.mail.membership_instances[context.first.id],
+        query: nil,
+        page_token: nil
+      })
+
+    assert socket.assigns.mail.query == "everywhere"
+    assert socket.assigns.mail.page_token == "second-page"
 
     {:noreply, socket} = HomeMail.handle_event("mail:back", %{}, socket)
     assert socket.assigns.mail.list_key == page_key
@@ -485,16 +751,101 @@ defmodule MonolithWeb.MailLiveTest do
   end
 
   test "detach is workspace-local; account remains reusable", context do
+    attach = %{"id" => context.first.id, "workspace_id" => context.workspace.id}
+
+    detach =
+      Map.put(
+        attach,
+        "membership_id",
+        context.socket.assigns.mail.membership_instances[context.first.id]
+      )
+
     assert {:noreply, socket} =
-             HomeMail.handle_event("mail:detach", %{"id" => context.first.id}, context.socket)
+             HomeMail.handle_event("mail:detach", detach, context.socket)
 
     refute context.first.id in socket.assigns.mail.memberships
     assert Enum.any?(socket.assigns.mail.accounts, &(&1.id == context.first.id))
 
     assert {:noreply, socket} =
-             HomeMail.handle_event("mail:attach", %{"id" => context.first.id}, socket)
+             HomeMail.handle_event("mail:attach", attach, socket)
 
     assert context.first.id in socket.assigns.mail.memberships
+    new_id = socket.assigns.mail.membership_instances[context.first.id]
+    refute new_id == detach["membership_id"]
+    assert {:noreply, socket} = HomeMail.handle_event("mail:detach", detach, socket)
+    assert socket.assigns.mail.membership_instances[context.first.id] == new_id
+
+    other = HomeMail.open_workspace(socket, context.other_workspace)
+    assert {:noreply, other} = HomeMail.handle_event("mail:attach", attach, other)
+    refute context.first.id in other.assigns.mail.memberships
+    assert {:ok, []} = Mail.workspace_accounts(context.other_workspace.id, actor: @owner)
+  end
+
+  test "refocusing after detach and reattach discards the old search, page and thread before any new read",
+       ctx do
+    base = "/workspaces/#{ctx.workspace.id}/accounts/#{ctx.first.id}/mail"
+    {:ok, reader, _} = live(ctx.conn, base <> "/threads/t1?q=everywhere&page_token=next")
+    assert complete(reader) =~ "Private conversation subject"
+    replace_membership(ctx)
+    assert :sys.get_state(reader.pid).socket.assigns.mail.account_id == ctx.first.id
+    render_click(reader, "mail:refocus", %{})
+    mail = :sys.get_state(reader.pid).socket.assigns.mail
+
+    assert {mail.account_id, mail.query, mail.page_token, mail.thread_id, mail.binding, mail.task} ==
+             {nil, nil, nil, nil, nil, nil}
+
+    refute render(reader) =~ "everywhere"
+    assert [] == all_enqueued(worker: ReadWorker)
+  end
+
+  defp replace_membership(ctx) do
+    {:ok, old} = Mail.find_membership(ctx.workspace.id, ctx.first.id, actor: @owner)
+    # Change the edge without publishing an application signal; this is the
+    # missed-notification case the HTTP landing and refocus must both fence.
+    assert :ok = Mail.detach_account(old, actor: @owner)
+    assert {:ok, true} = Mail.link(ctx.workspace.id, ctx.first.id, actor: @owner)
+    {:ok, current} = Mail.find_membership(ctx.workspace.id, ctx.first.id, actor: @owner)
+    refute old.id == current.id
+  end
+
+  test "delayed search cannot send private terms under a different account, origin or generation",
+       ctx do
+    Application.put_env(:monolith, :gmail_provider, Monolith.TestGoogle)
+    workspace = "/workspaces/#{ctx.workspace.id}/accounts/#{ctx.first.id}/mail"
+    home = "/accounts/#{ctx.first.id}/mail"
+    {:ok, view, _} = live(ctx.conn, workspace)
+    terms = "synthetic private search"
+    saved = search_form(complete(view), terms)
+    ids = search_ids(render(view))
+
+    for path <- ["/accounts/#{ctx.second.id}/mail", home, workspace] do
+      render_patch(view, path)
+      current = search_form(complete(view), terms)
+
+      if path != workspace,
+        do: assert(Enum.all?(Enum.zip(ids, search_ids(render(view))), fn {a, b} -> a != b end))
+
+      stale =
+        if path == workspace do
+          [
+            Map.put(current, "generation", Ash.UUID.generate()),
+            Map.put(current, "membership_id", Ash.UUID.generate())
+          ]
+        else
+          [saved]
+        end
+
+      before = Monolith.TestMail.calls()
+
+      for form <- stale do
+        render_submit(view, "mail:search", %{"mail_search" => form})
+        assert [] == all_enqueued(worker: ReadWorker)
+        refute render(view) =~ terms
+        assert :sys.get_state(view.pid).socket.assigns.navigation_path == path
+      end
+
+      assert Monolith.TestMail.calls() == before
+    end
   end
 
   test "leaving drops all mail and ignores late results, PubSub and unknown callbacks", context do
@@ -530,10 +881,6 @@ defmodule MonolithWeb.MailLiveTest do
 
   test "Oban-owned reads paginate, search and render bodies without socket payloads",
        context do
-    previous_provider = Application.fetch_env(:monolith, :gmail_provider)
-    previous_vault = Application.fetch_env(:monolith, :gmail_vault)
-    Application.put_env(:monolith, :gmail_provider, FakeProvider)
-    Application.put_env(:monolith, :gmail_vault, FakeVault)
     telemetry_id = {__MODULE__, make_ref()}
 
     :ok =
@@ -544,14 +891,9 @@ defmodule MonolithWeb.MailLiveTest do
         self()
       )
 
-    on_exit(fn ->
-      :telemetry.detach(telemetry_id)
-      restore(:gmail_provider, previous_provider)
-      restore(:gmail_vault, previous_vault)
-    end)
+    on_exit(fn -> :telemetry.detach(telemetry_id) end)
 
-    {:ok, view, _} =
-      live_isolated(context.conn, Harness, session: %{"workspace_id" => context.workspace.id})
+    {:ok, view, _} = live(context.conn, "/workspaces/#{context.workspace.id}")
 
     assert has_element?(
              view,
@@ -563,10 +905,10 @@ defmodule MonolithWeb.MailLiveTest do
 
     assert has_element?(
              view,
-             ".mail-inbox-heading #mail-search input[type=search][aria-label='Search Gmail']"
+             ".mail-inbox-heading .mail-search input[type=search][aria-label='Search Gmail']"
            )
 
-    assert has_element?(view, "#mail-search button[type=submit]", "Search")
+    assert has_element?(view, ".mail-search button[type=submit]", "Search")
 
     assert has_element?(
              view,
@@ -586,7 +928,7 @@ defmodule MonolithWeb.MailLiveTest do
 
     render_click(view, "mail:next", %{})
     assert complete(view) =~ "Next page"
-    view |> form("#mail-search", mail_search: %{query: "everywhere"}) |> render_submit()
+    view |> form(".mail-search", mail_search: %{query: "everywhere"}) |> render_submit()
     assert complete(view) =~ "Account-wide match"
 
     assert has_element?(
@@ -632,21 +974,120 @@ defmodule MonolithWeb.MailLiveTest do
     refute inspect(rendered_sockets) =~ "Private conversation subject"
   end
 
+  test "reader expiry refetches without removing the active editor; authority loss removes it",
+       ctx do
+    old = Application.fetch_env(:monolith, :gmail_writes_enabled)
+    Application.put_env(:monolith, :gmail_writes_enabled, true)
+    on_exit(fn -> restore(:gmail_writes_enabled, old) end)
+
+    {:ok, account} =
+      Monolith.TestGoogleGrant.accept(
+        ctx.workspace.id,
+        %{subject: "writer", email: "writer@example.test"},
+        "fake-refresh",
+        :write
+      )
+
+    path = "/workspaces/#{ctx.workspace.id}/accounts/#{account.id}/mail/threads/t1"
+    {:ok, view, _} = live(ctx.conn, path)
+    complete(view)
+    %{mail: mail, current_actor: actor} = :sys.get_state(view.pid).socket.assigns
+    assert mail.binding_ready
+    selector = "##{mail.editor_dom_id}"
+    assert has_element?(view, selector)
+
+    assert {:ok, %{handle: handle, epoch: epoch}} =
+             Mail.mailbox_request(
+               :open_editor,
+               %{"binding" => mail.binding, "kind" => "reply", "source" => "m1"},
+               actor: actor
+             )
+
+    send(ViewData, {:expire, mail.data_ref})
+
+    assert {:ok, %{error: :reader_expired}} =
+             Mail.mailbox_request(:links, %{binding: mail.binding}, actor: actor)
+
+    render_click(view, "mail:refocus", %{})
+    assert has_element?(view, selector)
+    assert [read] = all_enqueued(worker: ReadWorker)
+    render_click(view, "mail:refocus", %{})
+    assert [%{id: read_id}] = all_enqueued(worker: ReadWorker)
+    assert read_id == read.id
+    complete(view)
+    assert has_element?(view, selector)
+    assert :sys.get_state(view.pid).socket.assigns.mail.binding == mail.binding
+
+    # Interrupted first seal: no Gmail draft exists, the hook retires the
+    # handle and the browser DOM is the owner's only copy. On the next expiry
+    # the old binding *is* revoked; it must never become writable again.
+    params = %{"handle" => handle, "epoch" => epoch, "binding" => mail.binding}
+    assert {:ok, retired} = Mail.mailbox_request(:retire_editor, params, actor: actor)
+    refute Map.has_key?(retired, :error)
+    fresh = :sys.get_state(view.pid).socket.assigns.mail
+    send(ViewData, {:expire, fresh.data_ref})
+
+    assert {:ok, %{error: :revoked}} =
+             Mail.mailbox_request(:links, %{binding: mail.binding}, actor: actor)
+
+    render_click(view, "mail:refocus", %{})
+    assert has_element?(view, selector)
+    assert [_] = all_enqueued(worker: ReadWorker)
+    assert {:ok, %{error: :revoked}} = Mail.mailbox_request(:prepare_send, params, actor: actor)
+    complete(view)
+    assert has_element?(view, selector)
+    refute :sys.get_state(view.pid).socket.assigns.mail.binding == mail.binding
+
+    membership = mail.membership_instances[account.id]
+    assert {:ok, true} = Mail.unlink(ctx.workspace.id, account.id, membership, actor: actor)
+    render_click(view, "mail:refocus", %{})
+    refute has_element?(view, selector)
+
+    assert {:ok, %{error: :revoked}} =
+             Mail.mailbox_request(:links, %{binding: mail.binding}, actor: actor)
+  end
+
+  test "refocusing after a missed revision signal requests one fresh read, never another account's data",
+       ctx do
+    {:ok, view, _} = live(ctx.conn, "/workspaces/#{ctx.workspace.id}")
+
+    unrelated = DisconnectWorker.new(%{operation_id: Ash.UUID.generate()}) |> Oban.insert!()
+    render_click(view, "mail:select", %{"id" => ctx.first.id})
+    assert complete(view) =~ "Private inbox subject"
+
+    advance = fn account ->
+      account
+      |> Ash.Changeset.for_update(
+        :advance_mailbox,
+        %{
+          expected_generation: account.generation,
+          expected_revision: account.mailbox_revision,
+          refresh_at: DateTime.utc_now()
+        },
+        actor: %{role: :mail_service, account_id: account.id}
+      )
+      |> Ash.update!()
+    end
+
+    advance.(ctx.second)
+    render_click(view, "mail:refocus", %{})
+    assert [] == all_enqueued(worker: ReadWorker)
+
+    advance.(ctx.first)
+    refute render_click(view, "mail:refocus", %{}) =~ "Private inbox subject"
+    assert [first_read] = all_enqueued(worker: ReadWorker)
+    render_click(view, "mail:refocus", %{})
+    assert [same_read] = all_enqueued(worker: ReadWorker)
+    assert same_read.id == first_read.id
+    assert complete(view) =~ "Private inbox subject"
+    assert Monolith.Repo.get!(Oban.Job, unrelated.id).state == "available"
+  end
+
   test "429 PubSub updates and manual Refresh cannot start another provider call", context do
-    {:ok, _} = Monolith.TestMail.start()
-    Monolith.TestMailVault.put(context.first.id, "synthetic-ui-cooldown")
-    previous_provider = Application.fetch_env(:monolith, :gmail_provider)
-    previous_vault = Application.fetch_env(:monolith, :gmail_vault)
+    Monolith.TestMailVault.put(context.first.credential_slot, "synthetic-ui-cooldown")
     Application.put_env(:monolith, :gmail_provider, Monolith.TestGoogle)
-    Application.put_env(:monolith, :gmail_vault, Monolith.TestMailVault)
 
-    on_exit(fn ->
-      restore(:gmail_provider, previous_provider)
-      restore(:gmail_vault, previous_vault)
-    end)
-
-    {:ok, view, _} =
-      live_isolated(context.conn, Harness, session: %{"workspace_id" => context.workspace.id})
+    {:ok, view, _} = live(context.conn, "/workspaces/#{context.workspace.id}")
 
     render_click(view, "mail:select", %{"id" => context.first.id})
     assert complete(view) =~ "synthetic-ui-cooldown"
@@ -712,15 +1153,31 @@ defmodule MonolithWeb.MailLiveTest do
   defp restore(key, :error), do: Application.delete_env(:monolith, key)
 
   defp account(name) do
-    Mail.save_connection!(
-      %{
-        id: Ash.UUID.generate(),
-        subject: "fake-#{name}",
-        email: "#{name}@example.test",
-        generation: Ash.UUID.generate()
-      },
-      actor: @owner
-    )
+    account =
+      Monolith.TestGoogleGrant.create!(%{subject: "fake-#{name}", email: "#{name}@example.test"})
+
+    :ok = Monolith.TestMailVault.put(account.credential_slot, "fake-refresh")
+    account
+  end
+
+  defp search_ids(html) do
+    document = LazyHTML.from_fragment(html)
+
+    for selector <- [".mail-search", ".mail-search input[type=search]"] do
+      [id] = LazyHTML.query(document, selector) |> LazyHTML.attribute("id")
+      id
+    end
+  end
+
+  defp search_form(html, query) do
+    document = LazyHTML.from_fragment(html)
+
+    Map.new(~w(account_id generation origin workspace_id membership_id), fn key ->
+      control = LazyHTML.query(document, ".mail-search input[name='mail_search[#{key}]']")
+      [value] = LazyHTML.attribute(control, "value")
+      {key, value}
+    end)
+    |> Map.put("query", query)
   end
 
   defp select(socket, id) do
@@ -736,6 +1193,8 @@ defmodule MonolithWeb.MailLiveTest do
         %{
           account_id: id,
           workspace_id: socket.assigns.mail.workspace_id,
+          generation: Enum.find(socket.assigns.mail.accounts, &(&1.id == id)).generation,
+          membership_id: socket.assigns.mail.membership_instances[id],
           owner: self(),
           kind: :page,
           query: nil,
@@ -746,7 +1205,9 @@ defmodule MonolithWeb.MailLiveTest do
         options
       )
 
-    assert {:ok, %{operation_id: operation}} = Mail.request_read(args, actor: @owner)
+    assert {:ok, %{operation_id: operation}} =
+             Mail.request_read(args, actor: socket.assigns.current_actor)
+
     change(socket, %{task: operation, loading: true})
   end
 

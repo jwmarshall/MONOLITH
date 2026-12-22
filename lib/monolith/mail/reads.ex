@@ -6,25 +6,49 @@ defmodule Monolith.Mail.Reads do
   alias Monolith.Security.Vault
   @owner %{role: :local_owner}
   @limit 128
+  @scope_keys [
+    :account_id,
+    :generation,
+    :mailbox_revision,
+    :workspace_id,
+    :membership_id,
+    :session_digest
+  ]
 
   def request(args, actor) do
     with true <- args.owner == self(),
-         {:ok, %{status: status, generation: generation}} <-
+         {:ok, %{status: status, generation: generation} = account} <-
            Mail.get_account(args.account_id, actor: actor),
          true <- status != :disconnected,
-         true <- authorized?(Map.get(args, :workspace_id), args.account_id, actor),
-         true <- args.kind != :credentials or args.generation == generation,
+         {:ok, membership} <- membership(Map.get(args, :workspace_id), args.account_id, actor),
+         true <- matches_origin?(args, generation, membership),
          id = Ash.UUID.generate(),
          {:ok, previous} <- RequestOwners.register(id, args.owner) do
-      admit_registered(args, actor, id, generation, previous)
+      scope = %{
+        generation: generation,
+        mailbox_revision: account.mailbox_revision,
+        membership_id: membership,
+        session_digest: Map.get(actor, :session_digest)
+      }
+
+      admit_registered(args, actor, id, scope, previous)
     else
       _ -> {:error, :unavailable}
     end
   end
 
-  defp admit_registered(args, actor, id, generation, previous) do
+  defp matches_origin?(args, generation, membership) do
+    expected_generation = Map.get(args, :generation)
+    expected_membership = Map.get(args, :membership_id)
+
+    (args.kind != :credentials or not is_nil(expected_generation)) and
+      (is_nil(expected_generation) or generation == expected_generation) and
+      (is_nil(expected_membership) or membership == expected_membership)
+  end
+
+  defp admit_registered(args, actor, id, scope, previous) do
     args
-    |> persist_request(actor, id, generation, previous)
+    |> persist_request(actor, id, scope, previous)
     |> accepted(id)
   rescue
     _ -> admission_failed(id)
@@ -32,7 +56,7 @@ defmodule Monolith.Mail.Reads do
     _, _ -> admission_failed(id)
   end
 
-  defp persist_request(args, actor, id, generation, previous) do
+  defp persist_request(args, actor, id, scope, previous) do
     Ash.transact(ReadRequest, fn ->
       prune()
       previous_job = supersede(previous)
@@ -43,12 +67,17 @@ defmodule Monolith.Mail.Reads do
       attrs = %{
         id: id,
         account_id: args.account_id,
-        generation: generation,
+        generation: scope.generation,
+        mailbox_revision: scope.mailbox_revision,
+        membership_id: scope.membership_id,
+        session_digest: scope.session_digest,
         workspace_id: Map.get(args, :workspace_id),
         kind: args.kind,
         input: Map.take(args, [:query, :page_token, :thread_id, :force]),
         expires_at: DateTime.add(DateTime.utc_now(), 600)
       }
+
+      unless current?(attrs), do: Ash.DataLayer.rollback(ReadRequest, :stale_origin)
 
       request =
         ReadRequest
@@ -137,25 +166,28 @@ defmodule Monolith.Mail.Reads do
   end
 
   defp publish_current(result, request) do
-    case Ash.get(ReadRequest, request.id, actor: @owner) do
-      {:ok, %{state: :pending} = current} -> settle_result(result, current)
-      _ -> :ok
-    end
-  end
-
-  defp settle_result(result, request) do
-    if is_pid(RequestOwners.owner(request.id)) and current?(request) do
-      safe = protect(result, request)
-      publish_staged(request, safe)
-    else
-      update(request, %{state: :expired, input: %{}})
-    end
-  end
-
-  defp publish_staged(request, safe) do
-    with :ok <- RequestOwners.stage(request.id, safe) do
-      update(request, %{state: :complete, input: %{}, outcome: outcome(safe)})
+    with {:ok, :complete} <-
+           Ash.transact(ReadRequest, fn -> settle_current(request.id, result) end) do
+      :telemetry.execute([:monolith, :mail, :read, :committed], %{count: 1}, %{})
       RequestOwners.publish(request.id)
+    end
+  end
+
+  defp settle_current(id, result) do
+    with {:ok, %{state: :pending} = current} <- Ash.get(ReadRequest, id, actor: @owner) do
+      if current?(current) and is_pid(RequestOwners.owner(id)) do
+        stage_result(current, protect(result, current))
+      else
+        update(current, %{state: :expired, input: %{}})
+        :expired
+      end
+    end
+  end
+
+  defp stage_result(current, safe) do
+    with :ok <- RequestOwners.stage(current.id, safe) do
+      update(current, %{state: :complete, input: %{}, outcome: outcome(safe)})
+      :complete
     end
   end
 
@@ -197,29 +229,53 @@ defmodule Monolith.Mail.Reads do
     _, _ -> :ok
   end
 
-  defp authorized?(nil, _, %{role: :local_owner}), do: true
+  defp membership(nil, _, %{role: :local_owner}), do: {:ok, nil}
 
-  defp authorized?(workspace, account, actor) do
-    case Mail.workspace_accounts(workspace, actor: actor) do
-      {:ok, memberships} -> Enum.any?(memberships, &(&1.account_id == account))
-      _ -> false
+  defp membership(workspace, account, actor) do
+    case Mail.find_membership(workspace, account, actor: actor) do
+      {:ok, %{id: id}} -> {:ok, id}
+      _ -> :error
+    end
+  end
+
+  def dispatch_current?(id, binding) do
+    case Ash.get(ReadRequest, id, actor: @owner) do
+      {:ok, %{state: :pending} = request} ->
+        Map.take(request, @scope_keys) == Map.take(binding, @scope_keys) and
+          current?(request) and is_pid(RequestOwners.owner(id))
+
+      _ ->
+        false
     end
   end
 
   defp current?(request) do
     DateTime.compare(request.expires_at, DateTime.utc_now()) == :gt and
-      authorized?(request.workspace_id, request.account_id, @owner) and
+      valid_session?(request.session_digest) and
+      membership(request.workspace_id, request.account_id, @owner) == {:ok, request.membership_id} and
       match?(
-        {:ok, %{generation: generation, status: status}}
-        when generation == request.generation and status != :disconnected,
+        {:ok, %{generation: generation, status: status, mailbox_revision: revision}}
+        when generation == request.generation and revision == request.mailbox_revision and
+               status != :disconnected,
         Mail.get_account(request.account_id, actor: @owner)
       )
   end
 
+  defp valid_session?(nil), do: true
+
+  defp valid_session?(digest),
+    do:
+      match?(
+        {:ok, %{digest: ^digest}},
+        Monolith.Owner.verify_digest(digest, actor: %{role: :owner_auth_service})
+      )
+
   defp fetch(%{kind: :credentials} = request),
-    do: Mail.check_credentials(request.account_id, request.generation, actor: @owner)
+    do: Mail.check_credentials(request.account_id, request.generation, actor: read_actor(request))
 
   defp fetch(request) do
+    actor = read_actor(request)
+
     options =
       for key <- [:query, :page_token, :force],
           value = request.input[Atom.to_string(key)],
@@ -231,27 +287,34 @@ defmodule Monolith.Mail.Reads do
 
     case {request.workspace_id, request.kind} do
       {nil, :page} ->
-        Mail.account_page(request.account_id, options, actor: @owner)
+        Mail.account_page(request.account_id, options, actor: actor)
 
       {nil, :thread} ->
-        Mail.account_thread(request.account_id, thread, Map.take(options, [:force]),
-          actor: @owner
-        )
+        Mail.account_thread(request.account_id, thread, Map.take(options, [:force]), actor: actor)
 
       {workspace, :page} ->
-        Mail.mail_page(workspace, request.account_id, options, actor: @owner)
+        Mail.mail_page(workspace, request.account_id, options, actor: actor)
 
       {workspace, :thread} ->
         Mail.thread(workspace, request.account_id, thread, Map.take(options, [:force]),
-          actor: @owner
+          actor: actor
         )
     end
+  end
+
+  defp read_actor(request) do
+    scope = Map.take(request, @scope_keys)
+
+    @owner
+    |> Map.merge(scope)
+    |> Map.put(:read_request_id, request.id)
+    |> Map.put(:mail_read_scope, scope)
   end
 
   defp protect({:ok, %{data: data} = result}, request) when is_map(data) do
     case RequestOwners.owner(request.id) do
       owner when is_pid(owner) ->
-        scope = Map.take(request, [:account_id, :generation, :workspace_id])
+        scope = read_actor(request).mail_read_scope
 
         {:ok,
          result |> Map.put(:data, nil) |> Map.put(:data_ref, ViewData.put(data, owner, scope))}

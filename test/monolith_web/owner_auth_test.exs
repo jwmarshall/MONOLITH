@@ -117,7 +117,12 @@ defmodule MonolithWeb.OwnerAuthTest do
     {token, _} = session()
     conn = conn |> init_test_session(%{owner_session_token: token}) |> RequireOwner.call([])
     refute conn.halted
-    assert conn.assigns.current_actor == %{role: :local_owner}
+
+    assert conn.assigns.current_actor == %{
+             role: :local_owner,
+             session_digest: Actions.digest(token)
+           }
+
     refute Map.has_key?(conn.assigns, :owner_session_token)
     Owner.logout!(token)
 
@@ -147,9 +152,13 @@ defmodule MonolithWeb.OwnerAuthTest do
     assert {:cont, socket} =
              OwnerAuth.on_mount(:require_owner, %{}, %{"owner_session_token" => token}, socket())
 
-    assert socket.assigns.current_actor == %{role: :local_owner}
+    assert socket.assigns.current_actor == %{
+             role: :local_owner,
+             session_digest: Actions.digest(token)
+           }
+
     refute inspect(socket.assigns) =~ token
-    refute inspect(socket.assigns) =~ Actions.digest(token)
+    assert {:error, _} = Owner.verify_session(socket.assigns.current_actor.session_digest)
     lifecycle = socket.private.lifecycle
     [event_hook] = lifecycle.handle_event
     [params_hook] = lifecycle.handle_params

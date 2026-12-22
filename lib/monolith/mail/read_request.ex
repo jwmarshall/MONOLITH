@@ -14,7 +14,18 @@ defmodule Monolith.Mail.ReadRequest do
     defaults [:read, :destroy]
 
     create :request do
-      accept [:id, :account_id, :generation, :workspace_id, :kind, :input, :expires_at]
+      accept [
+        :id,
+        :account_id,
+        :generation,
+        :mailbox_revision,
+        :workspace_id,
+        :membership_id,
+        :session_digest,
+        :kind,
+        :input,
+        :expires_at
+      ]
     end
 
     update :settle do
@@ -34,6 +45,9 @@ defmodule Monolith.Mail.ReadRequest do
     attribute :account_id, :uuid, allow_nil?: false
     attribute :generation, :uuid, allow_nil?: false
     attribute :workspace_id, :uuid
+    attribute :mailbox_revision, :integer, allow_nil?: false, default: 0
+    attribute :membership_id, :uuid
+    attribute :session_digest, :binary, sensitive?: true
 
     attribute :kind, :atom,
       allow_nil?: false,

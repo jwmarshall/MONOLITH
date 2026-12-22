@@ -24,6 +24,12 @@ defmodule Monolith.Mail.Provider do
   capped at 5 MiB. Callers authorize attachment IDs against the account-scoped
   cached conversation; adapters do not make account or workspace policy decisions.
 
+  Gmail label evidence is per message. An observed empty label list proves false;
+  unavailable labels leave `draft`, `important` and `starred` unknown (`nil`).
+  Thread importance excludes drafts: `"all"`, `"none"`, `"mixed"`, `"unknown"`
+  or `"not_applicable"`. A cached read without this evidence cannot authorize
+  a selected-message action.
+
   Unread totals are inbox conversation counts, not message counts: `total` is the
   provider's unread-inbox total, while `recent` counts fully paged distinct unread
   inbox conversations received in a fixed preceding 24-hour UTC window. At most
@@ -56,6 +62,7 @@ defmodule Monolith.Mail.Provider do
           | :locked
   @type failure :: {:error, error()}
   @type summary :: %{
+          optional(:importance) => binary(),
           id: provider_id(),
           subject: binary(),
           from: binary(),
@@ -71,6 +78,9 @@ defmodule Monolith.Mail.Provider do
           size: non_neg_integer()
         }
   @type message :: %{
+          optional(:draft) => boolean() | nil,
+          optional(:important) => boolean() | nil,
+          optional(:starred) => boolean() | nil,
           id: provider_id(),
           from: binary(),
           to: binary(),
@@ -79,7 +89,7 @@ defmodule Monolith.Mail.Provider do
           text: binary(),
           attachments: [attachment_metadata()]
         }
-  @type thread :: %{id: provider_id(), messages: [message()]}
+  @type thread :: %{optional(:importance) => binary(), id: provider_id(), messages: [message()]}
   @type unread :: %{total: non_neg_integer(), recent: non_neg_integer()}
 
   @callback inbox(access_token(), page_token()) :: {:ok, page()} | failure()

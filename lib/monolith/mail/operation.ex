@@ -3,6 +3,19 @@ defmodule Monolith.Mail.Operation do
   use Ash.Resource, domain: Monolith.Mail, authorizers: [Ash.Policy.Authorizer]
 
   actions do
+    action :mailbox_request, :map do
+      argument :command, :atom, allow_nil?: false
+      argument :params, :map, allow_nil?: false, sensitive?: true
+      run Monolith.Mail.Writes
+    end
+
+    action :perform_write, :boolean do
+      argument :attempt_id, :uuid, allow_nil?: false
+      argument :lane, :atom, allow_nil?: false, constraints: [one_of: [:gmail, :gmail_media]]
+      argument :job_id, :integer, allow_nil?: false
+      run Monolith.Mail.Writes
+    end
+
     action :link, :boolean do
       argument :workspace_id, :uuid, allow_nil?: false
       argument :account_id, :uuid, allow_nil?: false
@@ -12,6 +25,7 @@ defmodule Monolith.Mail.Operation do
     action :unlink, :boolean do
       argument :workspace_id, :uuid, allow_nil?: false
       argument :account_id, :uuid, allow_nil?: false
+      argument :membership_id, :uuid, allow_nil?: false
       run Monolith.Mail.Operations
     end
 
@@ -34,6 +48,7 @@ defmodule Monolith.Mail.Operation do
       argument :account_id, :uuid, allow_nil?: false
       argument :workspace_id, :uuid
       argument :generation, :uuid
+      argument :membership_id, :uuid
 
       argument :kind, :atom,
         allow_nil?: false,
@@ -114,6 +129,8 @@ defmodule Monolith.Mail.Operation do
 
     action :attachment, :map do
       argument :account_id, :uuid, allow_nil?: false
+      argument :workspace_id, :uuid
+      argument :membership_id, :uuid
 
       argument :thread_id, :string,
         allow_nil?: false,
@@ -138,6 +155,16 @@ defmodule Monolith.Mail.Operation do
   end
 
   policies do
+    policy action(:mailbox_request) do
+      access_type :strict
+      authorize_if Monolith.Workspaces.LocalOwner
+    end
+
+    policy action(:perform_write) do
+      access_type :strict
+      authorize_if actor_attribute_equals(:role, :mail_writer)
+    end
+
     policy action([
              :link,
              :unlink,

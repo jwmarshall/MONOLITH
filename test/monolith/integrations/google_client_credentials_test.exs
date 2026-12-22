@@ -37,27 +37,37 @@ defmodule Monolith.Integrations.Google.ClientCredentialsTest do
   end
 
   test "bounded client pair roundtrips in the dedicated namespace" do
-    assert :ok = ClientCredentials.save("synthetic-client", "synthetic-secret")
+    epoch = Ash.UUID.generate()
+
+    assert {:ok, encoded} =
+             ClientCredentials.encode("synthetic-client", "synthetic-secret", epoch)
+
+    assert :ok = ClientCredentials.install(encoded)
 
     assert_received {:write, "710dd510-61ed-4e6a-975c-78ce13f5d6e2", json,
                      "MONOLITH Google OAuth"}
 
     assert Jason.decode!(json) == %{
              "client_id" => "synthetic-client",
+             "epoch" => epoch,
              "client_secret" => "synthetic-secret"
            }
 
-    assert {:ok, %{client_id: "synthetic-client", client_secret: "synthetic-secret"}} =
-             ClientCredentials.read()
+    assert {:ok,
+            %{client_id: "synthetic-client", client_secret: "synthetic-secret", epoch: ^epoch}} =
+             ClientCredentials.load()
 
     assert :ok = ClientCredentials.delete()
-    assert {:error, :invalid_configuration} = ClientCredentials.read()
+    assert {:error, :not_found} = ClientCredentials.load()
   end
 
   test "invalid values do not reach the keychain" do
     for value <- [nil, "", "has space", "line\nfeed", "nul\0byte", String.duplicate("x", 8193)] do
-      assert {:error, :invalid_configuration} = ClientCredentials.save(value, "synthetic-secret")
-      assert {:error, :invalid_configuration} = ClientCredentials.save("synthetic-client", value)
+      assert {:error, :invalid_configuration} =
+               ClientCredentials.encode(value, "synthetic-secret", Ash.UUID.generate())
+
+      assert {:error, :invalid_configuration} =
+               ClientCredentials.encode("synthetic-client", value, Ash.UUID.generate())
     end
 
     refute_received {:write, _, _, _}
@@ -71,12 +81,12 @@ defmodule Monolith.Integrations.Google.ClientCredentialsTest do
           String.duplicate("x", 20_001)
         ] do
       Process.put(:google_client_value, {:ok, value})
-      assert {:error, :invalid_configuration} = ClientCredentials.read()
+      assert {:error, :invalid_configuration} = ClientCredentials.load()
     end
 
     Process.put(:google_client_value, {:error, :locked})
-    assert {:error, :locked} = ClientCredentials.read()
+    assert {:error, :locked} = ClientCredentials.load()
     Process.put(:google_client_value, {:error, "synthetic private native error"})
-    assert {:error, :unavailable} = ClientCredentials.read()
+    assert {:error, :unavailable} = ClientCredentials.load()
   end
 end

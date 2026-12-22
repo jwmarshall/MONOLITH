@@ -4,6 +4,7 @@ defmodule Monolith.Mail.Operations do
   require Ash.Query
 
   alias Monolith.Caching
+  alias Monolith.Google
   alias Monolith.Google.Access
   alias Monolith.Mail
   alias Monolith.Mail.{Account, CacheEntry, Disconnects, Reads}
@@ -35,16 +36,27 @@ defmodule Monolith.Mail.Operations do
   end
 
   defp execute(:unlink, args, actor) do
-    memberships(args.workspace_id, actor)
-    |> Enum.filter(&(&1.account_id == args.account_id))
-    |> Enum.each(&Mail.detach_account!(&1, actor: actor))
+    case Mail.find_membership(args.workspace_id, args.account_id, actor: actor) do
+      {:ok, %{id: id} = row} when id == args.membership_id ->
+        case Mail.detach_account(row, actor: actor) do
+          :ok ->
+            broadcast(args.account_id)
+            {:ok, true}
 
-    broadcast(args.account_id)
-    {:ok, true}
+          _ ->
+            {:error, :revocation_pending}
+        end
+
+      {:ok, _} ->
+        {:ok, false}
+
+      _ ->
+        {:error, :unavailable}
+    end
   end
 
-  defp execute(:check_credentials, args, %{role: :local_owner}) do
-    {:ok, %{status: Access.check_credentials(args.account_id, args.generation)}}
+  defp execute(:check_credentials, args, %{role: :local_owner} = actor) do
+    {:ok, %{status: Access.check_credentials(args.account_id, args.generation, actor)}}
   end
 
   defp execute(:disconnect, args, actor), do: Disconnects.accept(args.account_id, actor)
@@ -74,11 +86,11 @@ defmodule Monolith.Mail.Operations do
 
         result =
           account
-          |> fetch(page_key(nil, nil), fn token -> provider().inbox(token, nil) end, true, actor)
+          |> fetch(page_key(nil, nil), {:inbox, nil}, true, actor)
           |> poll_result(unread_error)
 
         broadcast(id)
-        {:ok, if(same_connection?(account, actor), do: result, else: failure(:unavailable))}
+        deliver(account, actor, result)
 
       _ ->
         {:ok, %{skipped: true}}
@@ -88,25 +100,18 @@ defmodule Monolith.Mail.Operations do
   defp execute(:poll, _, _), do: {:ok, failure(:unavailable)}
 
   defp execute(action, args, actor) when action in [:page, :thread] do
-    with true <- member?(args.workspace_id, args.account_id, actor),
-         {:ok, %{status: :ready} = account} <- Mail.get_account(args.account_id, actor: actor) do
-      {key, request} = request(action, args)
-      result = fetch(account, key, request, args.force, actor)
-
-      # A detach/disconnect or reconnect while HTTP was running invalidates the result.
-      if member?(args.workspace_id, args.account_id, actor) and same_connection?(account, actor) do
-        {:ok, result}
-      else
-        {:ok, failure(:unavailable)}
-      end
+    with {:ok, %{status: status} = account} when status in [:ready, :reconnect] <-
+           Mail.get_account(args.account_id, actor: actor),
+         {:ok, actor} <- bind_membership(account, args.workspace_id, actor) do
+      read_conversation(action, args, account, actor)
     else
-      {:ok, %{status: :reconnect}} -> {:ok, failure(:reconnect)}
       _ -> {:ok, failure(:unavailable)}
     end
   end
 
   defp execute(:attachment, args, %{role: :local_owner} = actor) do
     with {:ok, %{status: :ready} = account} <- Mail.get_account(args.account_id, actor: actor),
+         {:ok, actor} <- attachment_actor(account, args, actor),
          {:ok, metadata} <-
            attachment_metadata(
              account,
@@ -117,14 +122,14 @@ defmodule Monolith.Mail.Operations do
            ),
          true <- metadata["size"] <= 5 * 1024 * 1024,
          :ok <- admit_request(account, actor),
-         {:ok, token} <- Access.access_token(account),
-         :ok <- admit_request(account, actor),
-         {:ok, bytes} <- provider().attachment(token, args.message_id, args.attachment_id),
+         {:ok, bytes} <-
+           Google.read(account, {:attachment, args.message_id, args.attachment_id}, actor),
          true <- byte_size(bytes) <= 5 * 1024 * 1024,
          true <- metadata["size"] == 0 or metadata["size"] == byte_size(bytes),
          {:ok, _current} <- current_account(account, actor) do
       {:ok,
        %{
+         scope: actor.mail_read_scope,
          attachment_id: metadata["attachment_id"],
          filename: metadata["filename"],
          mime_type: metadata["mime_type"],
@@ -141,19 +146,68 @@ defmodule Monolith.Mail.Operations do
   defp execute(action, args, %{role: :local_owner} = actor)
        when action in [:account_page, :account_thread] do
     case Mail.get_account(args.account_id, actor: actor) do
-      {:ok, %{status: :ready} = account} ->
+      {:ok, %{status: status} = account} when status in [:ready, :reconnect] ->
         kind = if action == :account_page, do: :page, else: :thread
-        {key, request} = request(kind, args)
-        result = fetch(account, key, request, args.force, actor)
-
-        if same_connection?(account, actor), do: {:ok, result}, else: {:ok, failure(:unavailable)}
-
-      {:ok, %{status: :reconnect}} ->
-        {:ok, failure(:reconnect)}
+        read_conversation(kind, args, account, actor)
 
       _ ->
         {:ok, failure(:unavailable)}
     end
+  end
+
+  defp read_conversation(_, _, %{status: :reconnect} = account, actor),
+    do: deliver(account, actor, failure(:reconnect))
+
+  defp read_conversation(action, args, account, actor) do
+    {key, request} = request(action, args)
+    result = fetch(account, key, request, args.force, actor)
+    deliver(account, actor, result)
+  end
+
+  defp deliver(account, actor, result) do
+    case scoped_account(account.id, actor) do
+      {:ok, %{status: :ready} = current} ->
+        {:ok, if(matches_read?(account, current, actor), do: result, else: failure(:unavailable))}
+
+      {:ok, %{status: :reconnect}} ->
+        # An invalid grant retires its generation. Report only the *current* status
+        # to a still-authorized origin; never deliver data from the retired read.
+        scope = actor[:mail_read_scope]
+
+        origin =
+          is_nil(scope) or (scope.account_id == account.id and active_origin?(scope, actor))
+
+        visible = origin and session_current?(actor[:session_digest])
+        {:ok, failure(if visible, do: :reconnect, else: :unavailable)}
+
+      _ ->
+        {:ok, failure(:unavailable)}
+    end
+  end
+
+  defp attachment_actor(account, args, actor) do
+    scope = %{
+      account_id: account.id,
+      generation: account.generation,
+      mailbox_revision: account.mailbox_revision,
+      workspace_id: Map.get(args, :workspace_id),
+      membership_id: Map.get(args, :membership_id),
+      session_digest: Map.get(actor, :session_digest)
+    }
+
+    if attachment_current?(scope, actor),
+      do: {:ok, Map.put(actor, :mail_read_scope, scope)},
+      else: :error
+  end
+
+  def attachment_current?(scope, %{role: :local_owner} = actor) do
+    scope.session_digest == actor[:session_digest] and session_current?(scope.session_digest) and
+      active_origin?(scope, actor) and
+      match?(
+        {:ok, %{generation: gen, mailbox_revision: rev, status: :ready}}
+        when gen == scope.generation and rev == scope.mailbox_revision,
+        Mail.get_account(scope.account_id, actor: actor)
+      )
   end
 
   defp attachment_metadata(account, thread_id, message_id, attachment_id, actor) do
@@ -174,16 +228,12 @@ defmodule Monolith.Mail.Operations do
     query = Map.get(args, :query)
     page = Map.get(args, :page_token)
 
-    fun =
-      if query in [nil, ""],
-        do: fn token -> provider().inbox(token, page) end,
-        else: fn token -> provider().search(token, query, page) end
-
-    {page_key(query, page), fun}
+    request = if query in [nil, ""], do: {:inbox, page}, else: {:search, query, page}
+    {page_key(query, page), request}
   end
 
   defp request(:thread, args),
-    do: {"thread:" <> args.thread_id, fn token -> provider().thread(token, args.thread_id) end}
+    do: {"thread:" <> args.thread_id, {:thread, args.thread_id}}
 
   defp page_key(query, page),
     do:
@@ -214,9 +264,8 @@ defmodule Monolith.Mail.Operations do
   end
 
   defp fetch_remote(account, key, request, cached, actor, policy) do
-    with {:ok, token} <- Access.access_token(account),
-         :ok <- admit_request(account, actor),
-         {:ok, payload} <- request.(token),
+    with :ok <- admit_request(account, actor),
+         {:ok, payload} <- Google.read(account, request, actor),
          {:ok, entry} <- publish(account, key, payload, actor, policy),
          {:ok, current} <- current_account(account, actor) do
       cached_result(entry, false, current, policy)
@@ -233,9 +282,7 @@ defmodule Monolith.Mail.Operations do
   # recently succeeded. HTTP and token access stay outside the short write transaction.
   defp fetch_unread(account, actor) do
     with :ok <- admit_request(account, actor),
-         {:ok, token} <- Access.access_token(account),
-         :ok <- admit_request(account, actor),
-         {:ok, count} <- request_unread(token),
+         {:ok, count} <- request_unread(account, actor),
          {:ok, error} when error in [nil, :rate_limited] <- publish_unread(account, count, actor) do
       error
     else
@@ -245,11 +292,14 @@ defmodule Monolith.Mail.Operations do
     end
   end
 
-  defp request_unread(token) do
-    case provider().inbox_unread(token) do
+  defp request_unread(account, actor) do
+    case Google.read(account, :inbox_unread, actor) do
       {:ok, %{total: total, recent: recent} = counts}
       when is_integer(total) and total >= 0 and is_integer(recent) and recent >= 0 ->
         {:ok, counts}
+
+      {:error, :cooldown} = refusal ->
+        refusal
 
       {:error, reason} ->
         {:error, safe_reason(reason)}
@@ -356,7 +406,12 @@ defmodule Monolith.Mail.Operations do
   defp cached_failure(entry, reason, actor) do
     # Provider/credential work may outlast retention, or Settings may shorten it.
     policy = Caching.policy!(:gmail)
-    account = %{id: entry.account_id, generation: entry.generation}
+
+    account = %{
+      id: entry.account_id,
+      generation: entry.generation,
+      mailbox_revision: entry.mailbox_revision
+    }
 
     case cache(account, entry.key, actor, policy) do
       nil -> failure(reason)
@@ -431,6 +486,7 @@ defmodule Monolith.Mail.Operations do
               payload: Jason.decode!(json),
               bytes: byte_size(json),
               generation: account.generation,
+              mailbox_revision: account.mailbox_revision,
               fetched_at: now,
               expires_at: DateTime.add(now, policy.retention_seconds)
             },
@@ -464,6 +520,7 @@ defmodule Monolith.Mail.Operations do
   defp result(entry, cached, policy),
     do: %{
       data: entry.payload,
+      mailbox_revision: entry.mailbox_revision,
       fetched_at: entry.fetched_at,
       cached: cached,
       stale: not Caching.fresh?(policy, entry.fetched_at),
@@ -490,7 +547,8 @@ defmodule Monolith.Mail.Operations do
       CacheEntry
       |> Ash.Query.for_read(:read, %{account_id: account.id}, actor: actor)
       |> Ash.Query.filter(
-        key == ^key and generation == ^account.generation and expires_at > ^DateTime.utc_now()
+        key == ^key and generation == ^account.generation and
+          mailbox_revision == ^account.mailbox_revision and expires_at > ^DateTime.utc_now()
       )
       |> Ash.read_one!()
 
@@ -549,11 +607,32 @@ defmodule Monolith.Mail.Operations do
     :ok
   end
 
+  defp bind_membership(account, workspace_id, actor) do
+    case Map.fetch(actor, :mail_read_scope) do
+      {:ok, %{workspace_id: ^workspace_id, account_id: id}} when id == account.id ->
+        if same_connection?(account, actor), do: {:ok, actor}, else: :error
+
+      :error ->
+        with {:ok, %{id: id}} <- Mail.find_membership(workspace_id, account.id, actor: actor) do
+          scope = %{
+            account_id: account.id,
+            workspace_id: workspace_id,
+            membership_id: id,
+            generation: account.generation,
+            mailbox_revision: account.mailbox_revision
+          }
+
+          {:ok, Map.put(actor, :mail_read_scope, scope)}
+        end
+
+      _ ->
+        :error
+    end
+  end
+
   @doc false
   def member?(workspace_id, account_id, actor),
-    do: Enum.any?(memberships(workspace_id, actor), &(&1.account_id == account_id))
-
-  defp memberships(workspace_id, actor), do: Mail.workspace_accounts!(workspace_id, actor: actor)
+    do: match?({:ok, %{id: _}}, Mail.find_membership(workspace_id, account_id, actor: actor))
 
   defp scoped_account(id, %{role: :local_owner} = actor), do: Mail.get_account(id, actor: actor)
 
@@ -563,8 +642,8 @@ defmodule Monolith.Mail.Operations do
 
   defp same_connection?(account, actor) do
     case scoped_account(account.id, actor) do
-      {:ok, %{status: status, generation: generation}} when status in [:ready, :reconnect] ->
-        generation == account.generation
+      {:ok, %{status: status} = current} when status in [:ready, :reconnect] ->
+        matches_read?(account, current, actor)
 
       _ ->
         false
@@ -573,20 +652,51 @@ defmodule Monolith.Mail.Operations do
 
   defp current_account(account, actor) do
     case scoped_account(account.id, actor) do
-      {:ok, %{status: :ready, generation: generation} = current}
-      when generation == account.generation ->
-        {:ok, current}
+      {:ok, %{status: :ready} = current} ->
+        if matches_read?(account, current, actor),
+          do: {:ok, current},
+          else: {:error, :unavailable}
 
       _ ->
         {:error, :unavailable}
     end
   end
 
+  defp matches_read?(account, current, actor) do
+    scope = Map.get(actor, :mail_read_scope)
+
+    account.generation == current.generation and
+      account.mailbox_revision == current.mailbox_revision and
+      session_current?(Map.get(actor, :session_digest)) and
+      (is_nil(scope) or
+         (scope.account_id == current.id and scope.generation == current.generation and
+            scope.mailbox_revision == current.mailbox_revision and active_origin?(scope, actor)))
+  end
+
+  defp session_current?(nil), do: true
+
+  defp session_current?(digest),
+    do:
+      match?(
+        {:ok, %{digest: ^digest}},
+        Monolith.Owner.verify_digest(digest, actor: %{role: :owner_auth_service})
+      )
+
+  defp active_origin?(%{workspace_id: nil, membership_id: nil}, _actor), do: true
+
+  defp active_origin?(%{workspace_id: workspace, membership_id: id, account_id: account}, actor)
+       when is_binary(workspace) and is_binary(id) do
+    match?(
+      {:ok, %{workspace_id: ^workspace, account_id: ^account}},
+      Mail.get_membership(id, actor: actor)
+    )
+  end
+
+  defp active_origin?(_, _), do: false
+
   @doc false
   def broadcast(id),
     do: Phoenix.PubSub.broadcast(Monolith.PubSub, "mail:#{id}", {:mail_changed, id})
-
-  defp provider, do: Access.provider()
 
   defp safe_reason(reason) when reason in [:invalid_grant, :unauthorized, :reconnect],
     do: :reconnect

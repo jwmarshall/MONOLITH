@@ -48,33 +48,56 @@ defmodule Monolith.TestSupport.OnboardingGoogleTransport do
 
   alias Monolith.TestSupport.OnboardingKeychain
 
+  @base_scope "openid email https://www.googleapis.com/auth/gmail.readonly"
+  @calendar_scope @base_scope <>
+                    " https://www.googleapis.com/auth/calendar.calendarlist.readonly" <>
+                    " https://www.googleapis.com/auth/calendar.events.readonly"
+  @mail_refresh "synthetic-mail-refresh"
+  @calendar_refresh "synthetic-refresh"
+
   @impl true
   def request(%{host: "oauth2.googleapis.com", path: "/token", method: "POST", body: body}, _opts) do
-    OnboardingKeychain.record(:exchange)
+    case URI.decode_query(body) do
+      %{"grant_type" => "authorization_code", "code" => "synthetic-code"} ->
+        token(:exchange, "synthetic-mail-access", @base_scope, @mail_refresh)
 
-    scope =
-      if URI.decode_query(body)["code"] == "synthetic-calendar-code",
-        do:
-          "openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events.readonly",
-        else: "openid email https://www.googleapis.com/auth/gmail.readonly"
+      %{"grant_type" => "authorization_code", "code" => "synthetic-calendar-code"} ->
+        token(:exchange, "synthetic-calendar-access", @calendar_scope, @calendar_refresh)
 
-    json(%{
-      access_token: "synthetic-onboarding-access",
-      refresh_token: "synthetic-onboarding-refresh",
-      token_type: "Bearer",
-      expires_in: 3600,
-      scope: scope
-    })
+      %{"grant_type" => "refresh_token", "refresh_token" => @mail_refresh} ->
+        token(:refresh, "refreshed-mail-access", @base_scope)
+
+      %{"grant_type" => "refresh_token", "refresh_token" => @calendar_refresh} ->
+        token(:refresh, "refreshed-calendar-access", @calendar_scope)
+
+      _ ->
+        json(%{error: "invalid_grant"}, 400)
+    end
   end
 
-  def request(%{host: "openidconnect.googleapis.com", path: "/v1/userinfo", method: "GET"}, _opts) do
+  def request(
+        %{host: "openidconnect.googleapis.com", path: "/v1/userinfo", method: "GET"} = req,
+        _opts
+      ) do
     OnboardingKeychain.record(:identity)
 
-    json(%{
-      sub: "synthetic-onboarding-subject",
-      email: "synthetic@example.invalid",
-      email_verified: true
-    })
+    case bearer(req) do
+      token
+      when token in [
+             "synthetic-mail-access",
+             "synthetic-calendar-access",
+             "refreshed-mail-access",
+             "refreshed-calendar-access"
+           ] ->
+        json(%{
+          sub: "synthetic-onboarding-subject",
+          email: "synthetic@example.invalid",
+          email_verified: true
+        })
+
+      _ ->
+        json(%{error: "invalid_token"}, 401)
+    end
   end
 
   def request(
@@ -82,12 +105,12 @@ defmodule Monolith.TestSupport.OnboardingGoogleTransport do
           host: "www.googleapis.com",
           path: "/calendar/v3/users/me/calendarList?" <> _,
           method: "GET"
-        },
+        } = req,
         _opts
       ) do
     OnboardingKeychain.record(:calendars)
 
-    json(%{
+    calendar_json(req, %{
       items: [
         %{id: "primary", summary: "Synthetic primary", selected: true},
         %{id: "shared@example.invalid", summary: "Synthetic shared", selected: false}
@@ -96,11 +119,11 @@ defmodule Monolith.TestSupport.OnboardingGoogleTransport do
   end
 
   def request(
-        %{host: "www.googleapis.com", path: "/calendar/v3/calendars/" <> _, method: "GET"},
+        %{host: "www.googleapis.com", path: "/calendar/v3/calendars/" <> _, method: "GET"} = req,
         _opts
       ) do
     OnboardingKeychain.record(:events)
-    json(%{items: []})
+    calendar_json(req, %{items: []})
   end
 
   def request(_request, _opts) do
@@ -108,8 +131,31 @@ defmodule Monolith.TestSupport.OnboardingGoogleTransport do
     {:error, :transport_error}
   end
 
-  defp json(value),
-    do:
-      {:ok,
-       %{status: 200, headers: [{"content-type", "application/json"}], body: Jason.encode!(value)}}
+  defp token(call, access, scope, refresh \\ nil) do
+    OnboardingKeychain.record(call)
+    data = %{access_token: access, scope: scope, expires_in: 3600, token_type: "Bearer"}
+    json(if refresh, do: Map.put(data, :refresh_token, refresh), else: data)
+  end
+
+  defp calendar_json(req, data) do
+    if bearer(req) in ["synthetic-calendar-access", "refreshed-calendar-access"],
+      do: json(data),
+      else: json(%{error: "insufficient_scope"}, 403)
+  end
+
+  defp bearer(%{headers: headers}) do
+    case List.keyfind(headers, "authorization", 0) do
+      {_, "Bearer " <> token} -> token
+      _ -> nil
+    end
+  end
+
+  defp json(value, status \\ 200) do
+    {:ok,
+     %{
+       status: status,
+       headers: [{"content-type", "application/json"}],
+       body: Jason.encode!(value)
+     }}
+  end
 end

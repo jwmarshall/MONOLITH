@@ -5,6 +5,7 @@ defmodule Monolith.MailUnreadTest do
   alias Monolith.Google.Access
   alias Monolith.Mail
   alias Monolith.Mail.PollWorker
+  alias Monolith.TestGoogleGrant
 
   @owner %{role: :local_owner}
 
@@ -28,7 +29,7 @@ defmodule Monolith.MailUnreadTest do
     accounts =
       for name <- ["a", "b"] do
         {:ok, account} =
-          Access.accept(
+          TestGoogleGrant.accept(
             workspace.id,
             %{subject: "unread-#{name}", email: "#{name}@example.invalid"},
             "token-#{name}"
@@ -49,7 +50,8 @@ defmodule Monolith.MailUnreadTest do
     assert {a.inbox_unread_count, a.inbox_unread_recent_count, a.inbox_unread_at,
             a.inbox_unread_error} == {nil, nil, nil, nil}
 
-    Mail.unlink!(workspace.id, a.id, actor: @owner)
+    member = Mail.find_membership!(workspace.id, a.id, actor: @owner)
+    Mail.unlink!(workspace.id, a.id, member.id, actor: @owner)
     Monolith.TestMail.unread_response({:ok, %{total: 0, recent: 0}})
     assert %{error: nil} = poll(a)
     observed = current(a)
@@ -223,8 +225,7 @@ defmodule Monolith.MailUnreadTest do
     set_status(a, %{last_error: :rate_limited, next_poll_at: deadline})
     calls = Monolith.TestMail.calls()
 
-    # Holding the token coordination lock makes access_token/1 block if reached.
-    # A denied poll must complete without waiting for credentials or provider work.
+    # Holding issuance coordination makes the test fail if a denied poll reaches refresh.
     Access.serial(a.id, fn ->
       task = async_poll(a)
       assert {:ok, %{error: :rate_limited}} = Task.yield(task, 2000)
@@ -242,6 +243,7 @@ defmodule Monolith.MailUnreadTest do
         next_poll_at: DateTime.add(DateTime.utc_now(), -1)
       })
 
+    # Model an admission refusal observed after its deadline, not a fresh provider 429.
     Monolith.TestMail.response({:error, :cooldown})
     assert %{error: :rate_limited} = poll(a)
     assert current(a).next_poll_at == expired.next_poll_at
@@ -267,7 +269,7 @@ defmodule Monolith.MailUnreadTest do
     assert Monolith.TestMail.calls() == calls
 
     {:ok, connected} =
-      Access.accept(workspace.id, %{subject: a.subject, email: a.email}, "new")
+      TestGoogleGrant.consent(workspace.id, a, "new")
 
     refute connected.generation == a.generation
 
@@ -293,11 +295,12 @@ defmodule Monolith.MailUnreadTest do
     for response <- [{:ok, %{total: 999, recent: 99}}, {:error, :rate_limited}] do
       account = current(a)
       {task, provider} = waiting_poll(account, response)
+      monitor = Process.monitor(provider)
 
       {:ok, reconnected} =
-        Access.accept(workspace.id, %{subject: a.subject, email: a.email}, "replacement")
+        TestGoogleGrant.consent(workspace.id, account, "replacement")
 
-      send(provider, :continue)
+      assert_receive {:DOWN, ^monitor, :process, ^provider, :killed}, 2_000
       assert %{error: :unavailable} = Task.await(task)
       assert current(a).generation == reconnected.generation
       assert current(a).last_error == nil
@@ -310,8 +313,9 @@ defmodule Monolith.MailUnreadTest do
 
   test "disconnect fences a count response already in flight", %{a: a} do
     {task, provider} = waiting_poll(a, {:ok, %{total: 999, recent: 99}})
+    monitor = Process.monitor(provider)
     assert %{local_removed: true} = Mail.disconnect!(a.id, actor: @owner)
-    send(provider, :continue)
+    assert_receive {:DOWN, ^monitor, :process, ^provider, :killed}, 2_000
     assert %{error: :unavailable} = Task.await(task)
     assert current(a).status == :disconnected
     assert current(a).inbox_unread_count == nil
@@ -337,6 +341,7 @@ defmodule Monolith.MailUnreadTest do
     Monolith.TestMail.response({:wait, self()})
     task = async_poll(a)
     assert_receive {:provider_waiting, provider}, 2000
+    refute provider == task.pid
     deadline = DateTime.add(DateTime.utc_now(), 300)
     set_status(a, %{last_error: :rate_limited, next_poll_at: deadline})
     send(provider, :continue)

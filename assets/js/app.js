@@ -16,6 +16,8 @@ import DailyOrientation from "./hooks/daily_orientation"
 import {CalendarDay, CalendarEventTime} from "./hooks/calendar_agenda"
 import ObservationTime from "./hooks/observation_time"
 import MailReader from "./hooks/mail_reader"
+import MailEditor from "./hooks/mail_editor"
+import MailFiling from "./hooks/mail_filing"
 import {MailDate, MailFreshness} from "./hooks/mail_time"
 import StageBackground, {observeStageImage} from "./hooks/stage_background"
 import Sidebar from "./hooks/sidebar"
@@ -36,7 +38,7 @@ const csrfToken = document.querySelector("meta[name='csrf-token']").getAttribute
 const liveSocket = new LiveSocket("/live", Socket, {
   longPollFallbackMs: 2500,
   params: {_csrf_token: csrfToken},
-  hooks: {...colocatedHooks, CalendarDay, CalendarEventTime, BrandReveal, WorkspaceIdle, NativeModal, WorkspaceEntrance, StageBackground, DailyOrientation, ObservationTime, MailReader, MailDate, MailFreshness, Sidebar, IdlePreference, CalendarEventDialog},
+  hooks: {...colocatedHooks, CalendarDay, CalendarEventTime, BrandReveal, WorkspaceIdle, NativeModal, WorkspaceEntrance, StageBackground, DailyOrientation, ObservationTime, MailReader, MailEditor, MailFiling, MailDate, MailFreshness, Sidebar, IdlePreference, CalendarEventDialog},
 })
 
 // Show progress bar on live navigation and form submits

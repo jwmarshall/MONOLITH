@@ -93,7 +93,7 @@ defmodule Monolith.Calendar.Operations do
   defp execute(:poll, args, actor) do
     if permitted_poll?(actor, args.account_id) do
       case admit(args, actor.role == :mail_service) do
-        {:ok, account, state} -> publish(args, fetch(account, state, args))
+        {:ok, account, state} -> publish(args, fetch(account, state, args, actor))
         _ -> {:ok, %{skipped: true}}
       end
     else
@@ -195,12 +195,14 @@ defmodule Monolith.Calendar.Operations do
     Enum.all?(ids, &MapSet.member?(known, &1))
   end
 
-  defp fetch(account, state, args) do
-    with {:ok, token} <- Access.access_token(account),
-         :ok <- admission(args),
-         {:ok, response} <- provider().calendars(token),
+  defp fetch(account, state, args, actor) do
+    actor =
+      Map.put(actor, :calendar_read_scope, Map.take(args, [:account_id, :generation, :revision]))
+
+    with :ok <- admission(args),
+         {:ok, response} <- Monolith.Google.read(account, :calendars, actor),
          {:ok, calendars, truncated} <- Payload.calendars(response) do
-      fetch_events(token, calendars, truncated, state, args)
+      fetch_events(account, actor, calendars, truncated, state, args)
     end
   rescue
     _ -> {:error, :provider}
@@ -208,11 +210,11 @@ defmodule Monolith.Calendar.Operations do
     _, _ -> {:error, :provider}
   end
 
-  defp fetch_events(token, calendars, truncated, state, args) do
+  defp fetch_events(account, actor, calendars, truncated, state, args) do
     {selected, selection_truncated} = Payload.selected(calendars, state)
     from = DateTime.add(state.from_at, -26 * 3600) |> DateTime.to_iso8601()
     to = DateTime.add(state.to_at, 26 * 3600) |> DateTime.to_iso8601()
-    request = %{token: token, from: from, to: to, state: state, args: args}
+    request = %{account: account, actor: actor, from: from, to: to, state: state, args: args}
     selected_calendars = Enum.filter(calendars, &(&1["id"] in selected))
 
     result =
@@ -228,7 +230,11 @@ defmodule Monolith.Calendar.Operations do
   defp fetch_calendar(calendar, {:ok, events, partial}, request) do
     with :ok <- admission(request.args),
          {:ok, payload} <-
-           provider().events(request.token, calendar["id"], request.from, request.to),
+           Monolith.Google.read(
+             request.account,
+             {:events, calendar["id"], request.from, request.to},
+             request.actor
+           ),
          {:ok, rows, limited} <- Payload.events(payload, calendar, request.state) do
       {:cont, {:ok, events ++ rows, partial or limited}}
     else
@@ -373,6 +379,14 @@ defmodule Monolith.Calendar.Operations do
     end
   end
 
+  @doc false
+  def read_current?(args) do
+    case current(args) do
+      {:ok, account, state} -> not cooldown?(state) and not Access.cooldown?(account)
+      _ -> false
+    end
+  end
+
   defp current(args) do
     account = account(args.account_id)
     state = state(args.account_id)
@@ -420,6 +434,30 @@ defmodule Monolith.Calendar.Operations do
         |> Map.merge(%{error: :unavailable, loading: false})
         |> store!()
     end
+  end
+
+  def rebind(id, generation) do
+    if previous = state(id) do
+      previous
+      |> Map.take(@fields)
+      |> Map.merge(%{
+        generation: generation,
+        revision: Ash.UUID.generate(),
+        calendars: [],
+        events: [],
+        catalog_at: nil,
+        fetched_at: nil,
+        last_poll_at: nil,
+        loading: false,
+        truncated: false,
+        selection_truncated: false,
+        error: nil,
+        next_poll_at: previous.cooldown_until || DateTime.utc_now()
+      })
+      |> store!()
+    end
+
+    :ok
   end
 
   def clear(id) do
@@ -547,9 +585,6 @@ defmodule Monolith.Calendar.Operations do
 
   defp safe_error(:cooldown), do: :rate_limited
   defp safe_error(_), do: :provider
-
-  defp provider,
-    do: Application.get_env(:monolith, :calendar_provider, Monolith.Integrations.Google.Calendar)
 
   defp broadcast(id),
     do: Phoenix.PubSub.broadcast(Monolith.PubSub, "mail:" <> id, {:calendar_changed, id})

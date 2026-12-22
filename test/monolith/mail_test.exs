@@ -2,9 +2,9 @@ defmodule Monolith.MailTest do
   use Monolith.DataCase
   use Oban.Testing, repo: Monolith.Repo, engine: Oban.Engines.Lite
   alias Ecto.Adapters.SQL.Sandbox
-  alias Monolith.Google.Access
   alias Monolith.Mail
   alias Monolith.Mail.{CacheEntry, DisconnectWorker, Operations, PollWorker, SweepWorker}
+  alias Monolith.TestGoogleGrant, as: Grant
   require Ash.Query
 
   @owner %{role: :local_owner}
@@ -29,10 +29,10 @@ defmodule Monolith.MailTest do
     workspace = Monolith.Workspaces.create_workspace!("Mail fixture", actor: @owner)
 
     {:ok, a} =
-      Access.accept(workspace.id, %{subject: "sub-a", email: "a@example.invalid"}, "token-a")
+      Grant.accept(workspace.id, %{subject: "sub-a", email: "a@example.invalid"}, "token-a")
 
     {:ok, b} =
-      Access.accept(workspace.id, %{subject: "sub-b", email: "b@example.invalid"}, "token-b")
+      Grant.accept(workspace.id, %{subject: "sub-b", email: "b@example.invalid"}, "token-b")
 
     %{workspace: workspace, a: a, b: b}
   end
@@ -45,21 +45,15 @@ defmodule Monolith.MailTest do
     refute a.calendar_enabled
 
     assert {:ok, enabled} =
-             Access.accept(
-               w.id,
-               %{subject: a.subject, email: a.email},
-               "calendar-refresh",
-               :calendar,
-               a.generation
-             )
+             Grant.consent(w.id, a, "calendar-refresh", :calendar)
 
     assert enabled.id == a.id
     assert enabled.calendar_enabled
     assert enabled.status == :ready
-    assert {:ok, "calendar-refresh"} = Monolith.TestMailVault.get(a.id)
+    assert {:ok, "calendar-refresh"} = Monolith.TestMailVault.get(enabled.credential_slot)
 
     assert {:ok, reconnected} =
-             Access.accept(w.id, %{subject: a.subject, email: a.email}, "gmail-refresh")
+             Grant.consent(w.id, enabled, "gmail-refresh")
 
     refute reconnected.calendar_enabled
     assert reconnected.id == a.id
@@ -80,16 +74,9 @@ defmodule Monolith.MailTest do
               revoked: false
             }} = Mail.disconnect(a.id, actor: @owner)
 
-    assert {:error, :reconnect} =
-             Access.accept(
-               w.id,
-               %{subject: a.subject, email: a.email},
-               "late-calendar-refresh",
-               :calendar,
-               a.generation
-             )
+    assert {:error, _} = Grant.consent(w.id, a, "late-calendar-refresh", :calendar)
 
-    assert {:ok, "token-a"} = Monolith.TestMailVault.get(a.id)
+    assert {:ok, "token-a"} = Monolith.TestMailVault.get(a.credential_slot)
     assert :ok = perform_job(DisconnectWorker, %{"operation_id" => operation_id})
 
     assert {:ok,
@@ -103,7 +90,7 @@ defmodule Monolith.MailTest do
               revoked: true
             }} = Mail.disconnect_status(a.id, actor: @owner)
 
-    assert {:error, :not_found} = Monolith.TestMailVault.get(a.id)
+    assert {:error, :not_found} = Monolith.TestMailVault.get(a.credential_slot)
     assert Mail.get_account!(a.id, actor: @owner).status == :disconnected
     assert Mail.workspace_accounts!(w.id, actor: @owner) |> Enum.all?(&(&1.account_id != a.id))
   end
@@ -114,10 +101,11 @@ defmodule Monolith.MailTest do
   } do
     Application.put_env(:monolith, :gmail_vault, Monolith.TestMailReadDenied)
 
-    assert {:error, {:keychain, :locked}} =
-             Access.accept(w.id, %{subject: a.subject, email: a.email}, "replacement-token")
+    # No new reusable token was returned: Gmail consent must prove the selected
+    # source. Failure cannot publish a replacement or overwrite the old slot.
+    assert {:error, _} = Grant.consent(w.id, a, nil)
 
-    assert {:ok, "token-a"} = Monolith.TestMailVault.get(a.id)
+    assert {:ok, "token-a"} = Monolith.TestMailVault.get(a.credential_slot)
     assert Mail.get_account!(a.id, actor: @owner).generation == a.generation
   end
 
@@ -126,11 +114,7 @@ defmodule Monolith.MailTest do
     assert {:ok, true} = Mail.link(other.id, a.id, actor: @owner)
 
     assert {:ok, again} =
-             Access.accept(
-               w.id,
-               %{subject: "sub-a", email: "renamed@example.invalid"},
-               "token-new"
-             )
+             Grant.consent(w.id, a, "token-new")
 
     assert again.id == a.id
     assert length(Mail.list_accounts!(actor: @owner)) == 2
@@ -139,7 +123,11 @@ defmodule Monolith.MailTest do
 
     assert_enqueued(
       worker: PollWorker,
-      args: %{account_id: again.id, generation: again.generation}
+      args: %{
+        account_id: again.id,
+        generation: again.generation,
+        mailbox_revision: again.mailbox_revision
+      }
     )
   end
 
@@ -198,10 +186,22 @@ defmodule Monolith.MailTest do
 
   test "an A-scoped service cannot upsert B through a conflicting Google subject", %{a: a, b: b} do
     assert {:error, _} =
-             Mail.save_connection(
-               %{id: a.id, subject: b.subject, email: a.email, generation: Ash.UUID.generate()},
+             Monolith.Mail.Account
+             |> Ash.Changeset.for_create(
+               :connect,
+               %{
+                 id: a.id,
+                 subject: b.subject,
+                 email: a.email,
+                 generation: Ash.UUID.generate(),
+                 grant_version: a.grant_version,
+                 client_epoch: a.client_epoch,
+                 credential_slot: a.credential_slot,
+                 credential_version: a.credential_version
+               },
                actor: %{role: :mail_service, account_id: a.id}
              )
+             |> Ash.create()
 
     current_a = Mail.get_account!(a.id, actor: @owner)
     current_b = Mail.get_account!(b.id, actor: @owner)
@@ -246,8 +246,16 @@ defmodule Monolith.MailTest do
     )
 
     Monolith.TestMail.response({:error, :invalid_grant})
-    assert {:ok, %{error: :reconnect}} = Mail.mail_page(w.id, a.id, %{force: true}, actor: @owner)
+
+    assert {:ok, %{error: :reconnect, data: nil}} =
+             Mail.mail_page(w.id, a.id, %{force: true}, actor: @owner)
+
     assert Mail.get_account!(a.id, actor: @owner).status == :reconnect
+
+    unrelated = Monolith.Workspaces.create_workspace!("No access here", actor: @owner)
+
+    assert {:ok, %{error: :unavailable, data: nil}} =
+             Mail.mail_page(unrelated.id, a.id, actor: @owner)
   end
 
   test "legacy cached threads retry for attachment metadata and preserve the body offline", %{
@@ -316,7 +324,8 @@ defmodule Monolith.MailTest do
     other = Monolith.Workspaces.create_workspace!("Shared", actor: @owner)
     Mail.link!(other.id, a.id, actor: @owner)
     Mail.thread!(w.id, a.id, "same-id", actor: @owner)
-    assert {:ok, true} = Mail.unlink(w.id, a.id, actor: @owner)
+    member = Mail.find_membership!(w.id, a.id, actor: @owner)
+    assert {:ok, true} = Mail.unlink(w.id, a.id, member.id, actor: @owner)
     assert {:ok, %{data: data}} = Mail.thread(other.id, a.id, "same-id", actor: @owner)
     assert data
 
@@ -332,7 +341,7 @@ defmodule Monolith.MailTest do
             }} = Mail.disconnect(a.id, actor: @owner)
 
     assert Mail.workspace_accounts!(other.id, actor: @owner) == []
-    assert {:ok, "token-a"} = Monolith.TestMailVault.get(a.id)
+    assert {:ok, "token-a"} = Monolith.TestMailVault.get(a.credential_slot)
     refute {:revoke, "token-a"} in Monolith.TestMail.calls()
 
     assert [] ==
@@ -353,7 +362,7 @@ defmodule Monolith.MailTest do
               revoked: true
             }} = Mail.disconnect_status(a.id, actor: @owner)
 
-    assert {:error, :not_found} = Monolith.TestMailVault.get(a.id)
+    assert {:error, :not_found} = Monolith.TestMailVault.get(a.credential_slot)
 
     assert {:ok, %{skipped: true}} =
              Mail.poll(a.id, a.generation, actor: %{role: :mail_service, account_id: a.id})
@@ -586,7 +595,7 @@ defmodule Monolith.MailTest do
     assert %{status: :disconnected, last_error: :keychain} =
              Mail.get_account!(a.id, actor: @owner)
 
-    assert {:ok, "token-a"} = Monolith.TestMailVault.get(a.id)
+    assert {:ok, "token-a"} = Monolith.TestMailVault.get(a.credential_slot)
     Application.put_env(:monolith, :gmail_vault, Monolith.TestMailVault)
 
     assert {:ok,
@@ -615,7 +624,7 @@ defmodule Monolith.MailTest do
 
     assert Enum.count(Monolith.TestMail.calls(), &match?({:revoke, "token-a"}, &1)) == 1
     assert Mail.get_account!(a.id, actor: @owner).last_error == nil
-    assert {:error, :not_found} = Monolith.TestMailVault.get(a.id)
+    assert {:error, :not_found} = Monolith.TestMailVault.get(a.credential_slot)
   end
 
   test "disconnect fences a thread response already in flight", %{workspace: w, a: a} do
@@ -665,12 +674,11 @@ defmodule Monolith.MailTest do
             }} = Mail.disconnect_status(a.id, actor: @owner)
   end
 
-  test "stale account status updates cannot undo a new connection generation", %{a: a} do
-    current =
-      Mail.save_connection!(
-        %{id: a.id, subject: a.subject, email: a.email, generation: Ash.UUID.generate()},
-        actor: @owner
-      )
+  test "stale account status updates cannot undo a new connection generation", %{
+    a: a,
+    workspace: w
+  } do
+    {:ok, current} = Grant.consent(w.id, a, "new-credential")
 
     assert {:error, _} =
              Mail.update_account(a, %{expected_generation: a.generation, status: :reconnect},
@@ -766,8 +774,11 @@ defmodule Monolith.MailTest do
     a: a,
     b: b
   } do
-    Mail.unlink!(w.id, a.id, actor: @owner)
-    Mail.unlink!(w.id, b.id, actor: @owner)
+    for account <- [a, b] do
+      member = Mail.find_membership!(w.id, account.id, actor: @owner)
+      Mail.unlink!(w.id, account.id, member.id, actor: @owner)
+    end
+
     assert %{error: :unavailable} = Mail.mail_page!(w.id, a.id, actor: @owner)
     assert %{error: :unavailable} = Mail.thread!(w.id, a.id, "same-id", actor: @owner)
     assert Monolith.TestMail.calls() == []
@@ -825,7 +836,8 @@ defmodule Monolith.MailTest do
   end
 
   test "attachment bytes are discarded when the account reconnects during provider fetch", %{
-    a: a
+    a: a,
+    workspace: w
   } do
     assert %{error: nil} = Mail.account_thread!(a.id, "same-id", actor: @owner)
     Monolith.TestMail.response({:wait_attachment, self()})
@@ -841,11 +853,7 @@ defmodule Monolith.MailTest do
     send(task.pid, :go)
     assert_receive {:attachment_waiting, provider}, 2000
 
-    connected =
-      Mail.save_connection!(
-        %{id: a.id, subject: a.subject, email: a.email, generation: Ash.UUID.generate()},
-        actor: @owner
-      )
+    {:ok, connected} = Grant.consent(w.id, a, "new-credential")
 
     send(provider, :continue)
     assert {:ok, %{error: :unavailable, data: nil}} = Task.await(task)
@@ -863,18 +871,30 @@ defmodule Monolith.MailTest do
 
   test "direct account reads reject reconnect and disconnected identities before provider work",
        %{
-         a: a
+         a: a,
+         b: b
        } do
-    for {status, error} <- [reconnect: :reconnect, disconnected: :unavailable] do
-      Mail.update_account!(a, %{expected_generation: a.generation, status: status}, actor: @owner)
-      assert %{error: ^error, data: nil} = Mail.account_page!(a.id, actor: @owner)
-      assert %{error: ^error, data: nil} = Mail.account_thread!(a.id, "same-id", actor: @owner)
+    for {account, status, error} <- [
+          {a, :reconnect, :reconnect},
+          {b, :disconnected, :unavailable}
+        ] do
+      Mail.update_account!(account, %{expected_generation: account.generation, status: status},
+        actor: @owner
+      )
+
+      assert %{error: ^error, data: nil} = Mail.account_page!(account.id, actor: @owner)
+
+      assert %{error: ^error, data: nil} =
+               Mail.account_thread!(account.id, "same-id", actor: @owner)
     end
 
     assert Monolith.TestMail.calls() == []
   end
 
-  test "direct account thread responses are fenced across a new connection generation", %{a: a} do
+  test "direct account thread responses are fenced across a new connection generation", %{
+    a: a,
+    workspace: w
+  } do
     Monolith.TestMail.response({:wait_thread, self()})
 
     task =
@@ -888,11 +908,7 @@ defmodule Monolith.MailTest do
     send(task.pid, :go)
     assert_receive {:thread_waiting, provider}, 2000
 
-    connected =
-      Mail.save_connection!(
-        %{id: a.id, subject: a.subject, email: a.email, generation: Ash.UUID.generate()},
-        actor: @owner
-      )
+    {:ok, connected} = Grant.consent(w.id, a, "new-credential")
 
     send(provider, :continue)
     assert {:ok, %{error: :unavailable, data: nil}} = Task.await(task)
@@ -918,17 +934,7 @@ defmodule Monolith.MailTest do
     send(task.pid, :go)
     assert_receive {:provider_waiting, provider}, 2000
 
-    # Model the committed disconnect fence without waiting for the serial vault
-    # boundary currently occupied by this fake token refresh.
-    Mail.update_account!(
-      a,
-      %{
-        expected_generation: a.generation,
-        status: :disconnected,
-        generation: Ash.UUID.generate()
-      },
-      actor: @owner
-    )
+    assert {:ok, %{local_removed: true}} = Mail.disconnect(a.id, actor: @owner)
 
     send(provider, :continue)
     assert {:ok, %{error: :unavailable, data: nil}} = Task.await(task)

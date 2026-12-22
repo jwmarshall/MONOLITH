@@ -8,36 +8,49 @@ defmodule Monolith.Integrations.Google.Transport do
   Test builds categorically refuse the production connector.
   """
 
+  alias Monolith.Google.DispatchGate
+  alias Monolith.Integrations.Google.MailUpload
+
   @callback request(map(), keyword()) ::
               {:ok, %{status: integer(), headers: list(), body: binary()}} | {:error, atom()}
 
   @max_body 10 * 1024 * 1024
   @max_headers 64 * 1024
 
-  def request(request, _options \\ []), do: guarded(request, &connect/2)
+  def request(request, _options \\ []),
+    do: guarded(request, &connect/2, &DispatchGate.check_turn/0)
 
   if Mix.env() == :test do
     @doc false
     def request_on_loopback(request, port) when port in 1..65_535 do
-      guarded(request, fn host, timeout ->
-        Mint.HTTP.connect(:http, {127, 0, 0, 1}, port,
-          hostname: host,
-          protocols: [:http1],
-          mode: :passive,
-          log: false,
-          max_header_list_size: @max_headers,
-          transport_opts: [timeout: timeout, send_timeout: timeout, send_timeout_close: true]
-        )
-      end)
+      guarded(
+        request,
+        fn host, timeout ->
+          Mint.HTTP.connect(:http, {127, 0, 0, 1}, port,
+            hostname: host,
+            protocols: [:http1],
+            mode: :passive,
+            log: false,
+            max_header_list_size: @max_headers,
+            transport_opts: [
+              timeout: timeout,
+              send_timeout: min(timeout, 1000),
+              send_timeout_close: true
+            ]
+          )
+        end,
+        fn -> :ok end
+      )
     end
   end
 
-  defp guarded(request, connector) do
+  defp guarded(request, connector, turn) do
     with :ok <- validate(request),
+         :ok <- turn.(),
          deadline = now() + request.timeout_ms,
          {:ok, conn} <- connector.(request.host, min(request.timeout_ms, 10_000)) do
       try do
-        send_request(conn, request, deadline)
+        with :ok <- turn.(), do: send_request(conn, request, deadline)
       after
         Mint.HTTP.close(conn)
       end
@@ -108,24 +121,331 @@ defmodule Monolith.Integrations.Google.Transport do
 
   defp allowed_target?(_, _, _), do: false
 
+  # Writer requests use a separate, closed wire grammar and never inherit the read
+  # path's body allowance, redirect behavior or buffer. The caller owns the socket.
+  @slice 65_536
+  @writer_headers ~w(authorization accept accept-encoding content-type content-length content-range x-upload-content-length x-upload-content-type)
+
+  def writer_request(req, _opts \\ []) do
+    writer(
+      req,
+      &connect(&1, &2, buffer: @slice, send_timeout: 1000),
+      fn -> DispatchGate.check_turn(:write) end,
+      &DispatchGate.before_mutation/0
+    )
+  end
+
   if Mix.env() == :test do
-    defp connect(_host, _timeout), do: {:error, :test_network_disabled}
+    @doc false
+    def writer_on_loopback(req, port, turn, mutation \\ &DispatchGate.before_mutation/0)
+        when port in 1..65_535 and is_function(turn, 0) and is_function(mutation, 0) do
+      writer(
+        req,
+        fn host, timeout ->
+          Mint.HTTP.connect(:http, {127, 0, 0, 1}, port,
+            protocols: [:http1],
+            hostname: host,
+            log: false,
+            mode: :passive,
+            max_header_list_size: @max_headers,
+            transport_opts: [
+              buffer: @slice,
+              timeout: timeout,
+              send_timeout: 1000,
+              send_timeout_close: true
+            ]
+          )
+        end,
+        turn,
+        mutation
+      )
+    end
+  end
+
+  defp writer(req, connector, turn, mutation) do
+    deadline = min(req.deadline, now() + 120_000)
+
+    with :ok <- writer_validate(req),
+         :ok <- turn.(),
+         left when left > 0 <- deadline - now(),
+         {:ok, conn} <- connector.(req.host, min(10_000, left)) do
+      try do
+        writer_emit(conn, req, turn, mutation, deadline)
+      after
+        Mint.HTTP.close(conn)
+      end
+    else
+      _ -> {:error, :not_emitted}
+    end
+  rescue
+    _ -> {:error, :transport_error}
+  catch
+    _, _ -> {:error, :transport_error}
+  end
+
+  def writer_validate(req) do
+    valid =
+      req.host == "gmail.googleapis.com" and is_integer(req.deadline) and
+        byte_size(req.path) <= 4096 and writer_target?(req.method, req.path, req.response) and
+        valid_writer_headers?(req.headers) and
+        writer_body?(req.body, MailUpload.values(req.headers, "content-length"))
+
+    if valid, do: :ok, else: {:error, :invalid_request}
+  rescue
+    _ -> {:error, :invalid_request}
+  end
+
+  defp valid_writer_headers?(headers) do
+    names = Enum.map(headers, &elem(&1, 0))
+
+    Enum.uniq(names) == names and header_bytes(headers) <= 16 * 1024 and
+      Enum.all?(headers, &valid_writer_header?/1)
+  end
+
+  defp valid_writer_header?({name, value}) do
+    name in @writer_headers and is_binary(value) and not Regex.match?(~r/[\x00-\x1f\x7f]/, value)
+  end
+
+  defp writer_body?("", []), do: true
+
+  defp writer_body?(body, [length]) when is_binary(body),
+    do: byte_size(body) <= @slice and length == to_string(byte_size(body))
+
+  defp writer_body?(body, [length]) when is_list(body) do
+    Enum.all?(body, &(is_binary(&1) and byte_size(&1) in 1..@slice)) and
+      IO.iodata_length(body) in 1..4_194_304 and length == to_string(IO.iodata_length(body))
+  end
+
+  defp writer_body?(_, _), do: false
+
+  defp writer_target?("GET", path, {:raw, _}) do
+    Regex.match?(
+      ~r|\A/gmail/v1/users/me/messages/[A-Za-z0-9_-]{1,256}\?format=raw&fields=id,threadId,raw\z|,
+      path
+    ) or
+      Regex.match?(
+        ~r|\A/gmail/v1/users/me/drafts/[A-Za-z0-9_-]{1,256}\?format=raw&fields=id,message\(id,threadId,raw\)\z|,
+        path
+      )
+  end
+
+  defp writer_target?("GET", path, :json) do
+    path in [
+      "/gmail/v1/users/me/labels?fields=labels(id,name,type)",
+      "/gmail/v1/users/me/settings/sendAs?fields=sendAs(sendAsEmail,isPrimary,isDefault,verificationStatus)"
+    ] or
+      Regex.match?(
+        ~r|\A/gmail/v1/users/me/drafts/[A-Za-z0-9_-]{1,256}\?format=minimal&fields=id,message\(id,threadId\)\z|,
+        path
+      )
+  end
+
+  defp writer_target?("POST", path, :json) do
+    path == "/gmail/v1/users/me/labels?fields=id,name,type" or
+      Regex.match?(
+        ~r"\A/gmail/v1/users/me/(?:threads/[A-Za-z0-9_-]{1,256}/(?:modify|trash)|messages/[A-Za-z0-9_-]{1,256}/modify)\?fields=id\z",
+        path
+      ) or
+      path in [
+        "/resumable/upload/gmail/v1/users/me/drafts?uploadType=resumable",
+        "/resumable/upload/gmail/v1/users/me/drafts/send?uploadType=resumable"
+      ]
+  end
+
+  defp writer_target?("PUT", path, :json) do
+    case :binary.split(path, "?") do
+      [base, "uploadType=resumable"] ->
+        Regex.match?(
+          ~r"\A/resumable/upload/gmail/v1/users/me/drafts/[A-Za-z0-9_-]{1,256}\z",
+          base
+        )
+
+      [base, _query] ->
+        Regex.match?(
+          ~r"\A/(?:resumable/)?upload/gmail/v1/users/me/drafts(?:/[A-Za-z0-9_-]{1,256})?\z",
+          base
+        ) and
+          match?(
+            {:ok, ^path},
+            MailUpload.session_path("https://gmail.googleapis.com" <> path, base)
+          )
+
+      _ ->
+        false
+    end
+  end
+
+  defp writer_target?(_, _, _), do: false
+
+  defp writer_emit(conn, req, turn, mutation, deadline) do
+    streaming = is_list(req.body)
+    first = if streaming, do: :stream, else: req.body
+
+    with :ok <- before_emission(turn, deadline),
+         :ok <- before_mutation(req.method, mutation),
+         {:ok, conn, ref} <- Mint.HTTP.request(conn, req.method, req.path, req.headers, first),
+         {:ok, conn} <- writer_body(conn, ref, req.body, turn, deadline) do
+      acc = %{
+        status: nil,
+        headers: [],
+        header_size: 0,
+        size: 0,
+        chunks: [],
+        pending: [],
+        pending_size: 0,
+        response: req.response
+      }
+
+      writer_recv(conn, ref, acc, deadline)
+    else
+      {:error, stop} when stop in [:not_emitted, :emission_stopped] -> {:error, stop}
+      _ -> {:error, :transport_error}
+    end
+  end
+
+  defp before_mutation("GET", _mutation), do: :ok
+
+  defp before_mutation(_, mutation) do
+    if mutation.() == :ok, do: :ok, else: {:error, :not_emitted}
+  end
+
+  defp before_emission(turn, deadline) do
+    if now() < deadline and turn.() == :ok, do: :ok, else: {:error, :not_emitted}
+  end
+
+  defp writer_body(conn, _, body, _, _) when is_binary(body), do: {:ok, conn}
+
+  defp writer_body(conn, ref, [], turn, deadline) do
+    # With Content-Length the final media slice (not Mint's :eof bookkeeping)
+    # may already have completed the mutation.
+    if before_emission(turn, deadline) == :ok,
+      do: Mint.HTTP.stream_request_body(conn, ref, :eof),
+      else: {:error, :emission_stopped}
+  end
+
+  defp writer_body(conn, ref, [slice | rest], turn, deadline) do
+    case before_emission(turn, deadline) do
+      :ok ->
+        with {:ok, conn} <- Mint.HTTP.stream_request_body(conn, ref, slice),
+             do: writer_body(conn, ref, rest, turn, deadline)
+
+      _ ->
+        {:error, :emission_stopped}
+    end
+  end
+
+  defp writer_recv(conn, ref, acc, deadline) do
+    left = deadline - now()
+
+    if left > 0 do
+      case Mint.HTTP.recv(conn, 0, min(15_000, left)) do
+        {:ok, conn, events} -> writer_events(events, conn, ref, acc, deadline)
+        {:error, _, reason, _} -> normalize_error(reason)
+      end
+    else
+      {:error, :timeout}
+    end
+  end
+
+  defp writer_events([], conn, ref, acc, deadline), do: writer_recv(conn, ref, acc, deadline)
+
+  defp writer_events([{:status, ref, status} | rest], conn, ref, %{status: nil} = acc, deadline),
+    do: writer_events(rest, conn, ref, %{acc | status: status}, deadline)
+
+  defp writer_events([{:headers, ref, hs} | rest], conn, ref, acc, deadline) do
+    size = acc.header_size + header_bytes(hs)
+    headers = acc.headers ++ hs
+
+    if size <= @max_headers and
+         MailUpload.values(headers, "content-encoding") in [[], ["identity"]],
+       do: writer_events(rest, conn, ref, %{acc | headers: headers, header_size: size}, deadline),
+       else: {:error, :invalid_response}
+  end
+
+  defp writer_events([{:data, ref, chunk} | rest], conn, ref, acc, deadline) do
+    case writer_data(acc, chunk) do
+      {:ok, acc} -> writer_events(rest, conn, ref, acc, deadline)
+      error -> error
+    end
+  end
+
+  defp writer_events([{:done, ref}], _, ref, %{status: 200, response: {:raw, scanner}} = acc, _) do
+    with {:ok, result} <- MailUpload.raw_finish(scanner),
+         do: {:ok, %{status: 200, headers: acc.headers, body: result}}
+  end
+
+  defp writer_events([{:done, ref}], _, ref, acc, _) do
+    body = IO.iodata_to_binary([Enum.reverse(acc.chunks), Enum.reverse(acc.pending)])
+    {:ok, %{status: acc.status, headers: acc.headers, body: body}}
+  end
+
+  defp writer_events(_, _, _, _, _), do: {:error, :invalid_response}
+
+  defp writer_data(%{status: 200, response: {:raw, scanner}} = acc, chunk) do
+    with {:ok, scanner} <- raw_slices(scanner, chunk),
+         do: {:ok, %{acc | response: {:raw, scanner}}}
+  end
+
+  defp writer_data(acc, chunk) do
+    size = byte_size(chunk) + acc.size
+
+    cond do
+      size > 1_048_576 ->
+        {:error, :response_too_large}
+
+      byte_size(chunk) == 0 ->
+        {:ok, acc}
+
+      true ->
+        # A one-byte HTTP chunk may reference a whole TLS record. Bound the
+        # number of retained fragments independently of the wire byte allowance.
+        part =
+          if :binary.referenced_byte_size(chunk) == byte_size(chunk),
+            do: chunk,
+            else: :binary.copy(chunk)
+
+        pending = [part | acc.pending]
+        n = acc.pending_size + byte_size(part)
+
+        if n >= 4096 do
+          packed = IO.iodata_to_binary(Enum.reverse(pending))
+          {:ok, %{acc | size: size, pending: [], pending_size: 0, chunks: [packed | acc.chunks]}}
+        else
+          {:ok, %{acc | size: size, pending: pending, pending_size: n}}
+        end
+    end
+  end
+
+  defp raw_slices(scanner, <<slice::binary-size(@slice), rest::binary>>) do
+    with {:ok, scanner} <- MailUpload.raw_feed(scanner, slice), do: raw_slices(scanner, rest)
+  end
+
+  defp raw_slices(scanner, tail), do: MailUpload.raw_feed(scanner, tail)
+
+  defp connect(host, timeout), do: connect(host, timeout, [])
+
+  if Mix.env() == :test do
+    defp connect(_host, _timeout, _overrides), do: {:error, :test_network_disabled}
   else
-    defp connect(host, timeout) do
+    defp connect(host, timeout, overrides) do
       Mint.HTTP.connect(:https, host, 443,
         protocols: [:http1],
         mode: :passive,
         log: false,
         max_header_list_size: @max_headers,
-        transport_opts: [
-          timeout: timeout,
-          send_timeout: timeout,
-          send_timeout_close: true,
-          verify: :verify_peer,
-          server_name_indication: String.to_charlist(host),
-          cacerts: :public_key.cacerts_get(),
-          versions: [:"tlsv1.3", :"tlsv1.2"]
-        ]
+        transport_opts:
+          Keyword.merge(
+            [
+              timeout: timeout,
+              send_timeout: min(timeout, 1000),
+              send_timeout_close: true,
+              verify: :verify_peer,
+              server_name_indication: String.to_charlist(host),
+              cacerts: :public_key.cacerts_get(),
+              versions: [:"tlsv1.3", :"tlsv1.2"]
+            ],
+            overrides
+          )
       )
     end
   end

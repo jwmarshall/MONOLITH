@@ -5,10 +5,10 @@ defmodule Monolith.OnboardingCalendarSetupTest do
   alias Ash.Resource.Info
   alias Monolith.Calendar
   alias Monolith.Calendar.{PollWorker, State}
-  alias Monolith.Google.Access
   alias Monolith.Mail
   alias Monolith.Onboarding
   alias Monolith.Onboarding.CalendarSetup
+  alias Monolith.TestGoogleGrant
 
   @owner %{role: :local_owner}
 
@@ -58,7 +58,7 @@ defmodule Monolith.OnboardingCalendarSetupTest do
     {:ok, progress} = Onboarding.save_workspace("Calendar guide", actor: @owner)
 
     {:ok, account} =
-      Access.accept(
+      TestGoogleGrant.accept(
         progress.workspace_id,
         %{subject: "guide-calendar", email: "guide@example.invalid"},
         "guide-token",
@@ -346,12 +346,7 @@ defmodule Monolith.OnboardingCalendarSetupTest do
     populate(c)
 
     {:ok, replacement} =
-      Access.accept(
-        c.workspace_id,
-        %{subject: c.account.subject, email: c.account.email},
-        "replacement-token",
-        :calendar
-      )
+      TestGoogleGrant.consent(c.workspace_id, c.account, "replacement-token", :calendar)
 
     assert replacement.generation != c.account.generation
     assert {:error, _} = prepare(c)
@@ -361,7 +356,10 @@ defmodule Monolith.OnboardingCalendarSetupTest do
 
     assert {:ok, %{generation: generation, catalog_at: nil}} = CalendarSetup.read(actor: @owner)
     assert generation == replacement.generation
-    assert state(replacement) == nil
+    rebound = state(replacement)
+    assert rebound.generation == replacement.generation
+    assert rebound.events == []
+    assert rebound.catalog_at == nil
 
     for {id, generation, opts} <- [
           {"malformed", replacement.generation, c.opts},
@@ -376,7 +374,7 @@ defmodule Monolith.OnboardingCalendarSetupTest do
                CalendarSetup.prepare(replacement.id, replacement.generation, window, c.opts)
     end
 
-    assert state(replacement) == nil
+    assert state(replacement) == rebound
   end
 
   test "a replaced workspace fences old forms even when the same Google account is shared", c do
@@ -404,7 +402,7 @@ defmodule Monolith.OnboardingCalendarSetupTest do
     Mail.detach_account!(membership, actor: @owner)
 
     {:ok, replacement} =
-      Access.accept(
+      TestGoogleGrant.accept(
         c.workspace_id,
         %{subject: "new-guide-account", email: "replacement@example.invalid"},
         "replacement-token",

@@ -5,8 +5,19 @@ defmodule Monolith.CalendarTest.Provider do
     Monolith.TestMail.record({:calendars, token})
 
     case Agent.get(__MODULE__, & &1.response) do
-      :ok -> {:ok, %{calendars: Agent.get(__MODULE__, & &1.calendars), truncated: false}}
-      error -> error
+      :ok ->
+        {:ok, %{calendars: Agent.get(__MODULE__, & &1.calendars), truncated: false}}
+
+      {:catalog_read, pid} ->
+        result = {:ok, %{calendars: Agent.get(__MODULE__, & &1.calendars), truncated: false}}
+        send(pid, {:catalog_received, self()})
+
+        receive do
+          :continue -> result
+        end
+
+      error ->
+        error
     end
   end
 
@@ -43,14 +54,16 @@ defmodule Monolith.CalendarTest do
   alias Monolith.Calendar
   alias Monolith.Calendar.{PollWorker, State, SweepWorker}
   alias Monolith.CalendarTest.Provider
-  alias Monolith.Google.Access
+  alias Monolith.Google
+  alias Monolith.Google.{Access, Scopes}
   alias Monolith.Mail
   alias Monolith.Mail.PollWorker, as: MailPollWorker
+  alias Monolith.TestGoogleGrant
   @owner %{role: :local_owner}
 
   setup do
     {:ok, _} = Monolith.TestMail.start()
-    keys = [:calendar_provider, :gmail_provider, :gmail_vault]
+    keys = [:calendar_provider, :gmail_provider, :gmail_vault, :gmail_writes_enabled]
     previous = Map.new(keys, &{&1, Application.get_env(:monolith, &1)})
     Application.put_env(:monolith, :calendar_provider, Provider)
     Application.put_env(:monolith, :gmail_provider, Monolith.TestGoogle)
@@ -58,16 +71,16 @@ defmodule Monolith.CalendarTest do
 
     on_exit(fn ->
       for {key, value} <- previous do
-        if value,
-          do: Application.put_env(:monolith, key, value),
-          else: Application.delete_env(:monolith, key)
+        if is_nil(value),
+          do: Application.delete_env(:monolith, key),
+          else: Application.put_env(:monolith, key, value)
       end
     end)
 
     workspace = Monolith.Workspaces.create_workspace!("Calendar fixture", actor: @owner)
 
     {:ok, a} =
-      Access.accept(
+      TestGoogleGrant.accept(
         workspace.id,
         %{subject: "calendar-a", email: "a@example.invalid"},
         "token-a",
@@ -75,7 +88,7 @@ defmodule Monolith.CalendarTest do
       )
 
     {:ok, b} =
-      Access.accept(
+      TestGoogleGrant.accept(
         workspace.id,
         %{subject: "calendar-b", email: "b@example.invalid"},
         "token-b",
@@ -153,6 +166,39 @@ defmodule Monolith.CalendarTest do
     |> Ash.create!()
   end
 
+  test "client replacement joins catalog before events; new epoch can poll with writes off", c do
+    Monolith.TestGoogleWire.install_client()
+    Monolith.TestGoogleWire.env(:gmail_writes_enabled, false)
+    prepared = prepare(c, c.a)
+    observer = self()
+    Agent.update(Provider, &%{&1 | response: {:catalog_read, observer}})
+    task = Task.async(fn -> poll(c.a, prepared.revision) end)
+    assert_receive {:catalog_received, owner}, 2_000
+
+    assert {:ok, true} =
+             Monolith.Google.save_client_credentials("replacement-client", "replacement-secret",
+               actor: @owner
+             )
+
+    refute Process.alive?(owner)
+    send(owner, :continue)
+    Task.await(task)
+    refute Enum.any?(Monolith.TestMail.calls(), &match?({:events, _, _, _, _}, &1))
+    Agent.update(Provider, &%{&1 | response: :ok})
+    suspended = Mail.get_account!(c.a.id, actor: @owner)
+    assert {:ok, renewed} = TestGoogleGrant.consent(c.workspace.id, suspended, "new-epoch-token")
+
+    assert {:ok, calendar} =
+             TestGoogleGrant.consent(c.workspace.id, renewed, "new-calendar-token", :calendar)
+
+    poll(calendar, prepare(c, calendar).revision)
+
+    assert Enum.any?(
+             Monolith.TestMail.calls(),
+             &match?({:events, "access:new-calendar-token", _, _, _}, &1)
+           )
+  end
+
   test "owner-only, no HTTP during prepare/snapshot, opaque jobs and mutation returns", c do
     assert {:error, _} = Calendar.prepare(c.a.id, c.from, c.to, c.date, "UTC")
     assert {:error, _} = Calendar.snapshot(c.a.id, c.from, c.to, c.date)
@@ -206,43 +252,81 @@ defmodule Monolith.CalendarTest do
     assert snapshot(c, c.a).events != []
   end
 
-  test "shared grant reset completes before replacement jobs and rejects old consent", c do
+  test "write consent rebinds retained Calendar context and rejects old consent", c do
+    Application.put_env(:monolith, :gmail_writes_enabled, true)
     prepared = prepare(c, c.a)
     poll(c.a, prepared.revision)
-    assert state(c.a).events != []
+    Calendar.select_calendars!(c.a.id, c.a.generation, [], actor: @owner)
+    deadline = DateTime.add(DateTime.utc_now(), 300)
+    update_state(c.a, %{cooldown_until: deadline})
+    old = state(c.a)
 
-    {:ok, replacement} =
-      Access.accept(
-        c.workspace.id,
-        %{subject: c.a.subject, email: c.a.email},
-        :reuse_existing,
-        :calendar,
-        c.a.generation
-      )
+    assert {:ok, replacement} =
+             TestGoogleGrant.consent(c.workspace.id, c.a, "replacement-token", :write)
 
+    assert replacement.write_enabled and replacement.calendar_enabled
     assert replacement.generation != c.a.generation
-    assert state(replacement) == nil
+    rebound = state(replacement)
+    assert rebound.generation == replacement.generation
+    refute rebound.revision == old.revision
+    assert rebound.explicit_selection
+    assert rebound.selected_ids == []
+    assert rebound.cooldown_until == deadline
+
+    assert {rebound.from_at, rebound.to_at, rebound.timezone} ==
+             {old.from_at, old.to_at, old.timezone}
+
+    assert rebound.calendars == []
+    assert rebound.events == []
+    assert is_nil(rebound.catalog_at) and is_nil(rebound.fetched_at)
+    refute rebound.loading
     refute Access.current?(c.a.id, c.a.generation)
     assert Access.current?(replacement.id, replacement.generation)
     assert poll(c.a, prepared.revision).skipped
-    assert {:ok, "token-a"} = Access.vault().get(replacement.id)
+    assert {:ok, "replacement-token"} = Access.vault().get(replacement.credential_slot)
+    assert {:error, :not_found} = Access.vault().get(c.a.credential_slot)
 
     assert_enqueued(
       worker: MailPollWorker,
       args: %{account_id: replacement.id, generation: replacement.generation}
     )
 
-    assert {:error, :reconnect} =
-             Access.accept(
-               c.workspace.id,
-               %{subject: c.a.subject, email: c.a.email},
-               "obsolete-callback-token",
-               :calendar,
-               c.a.generation
-             )
+    assert {:error, :wrong_account} =
+             TestGoogleGrant.consent(c.workspace.id, c.a, "obsolete-token", :calendar)
 
-    assert {:ok, "token-a"} = Access.vault().get(replacement.id)
+    assert {:ok, "replacement-token"} = Access.vault().get(replacement.credential_slot)
     assert Mail.get_account!(replacement.id, actor: @owner).generation == replacement.generation
+  end
+
+  test "narrowed active grants clear observations, not explicit choices, including none", c do
+    for {account, ids} <- [{c.a, []}, {c.b, ["shared"]}] do
+      Monolith.TestMail.response(:ok)
+      prepared = prepare(c, account)
+      assert poll(account, prepared.revision).error == nil
+      Calendar.select_calendars!(account.id, account.generation, ids, actor: @owner)
+      previous = state(account)
+
+      Monolith.TestMail.response(
+        {:ok, %{access_token: "narrow", scopes: Scopes.list(%{write: false, calendar: false})}}
+      )
+
+      assert {:error, :reconnect} = Google.read(account, :grant_health, @owner)
+      current = Mail.get_account!(account.id, actor: @owner)
+      refute current.calendar_enabled
+      assert current.status == :ready
+      dormant = state(current)
+      assert dormant.explicit_selection and dormant.selected_ids == ids
+      assert dormant.generation == current.generation and dormant.revision != previous.revision
+      assert dormant.calendars == [] and dormant.events == []
+      assert is_nil(dormant.catalog_at) and is_nil(dormant.fetched_at)
+      assert poll(account, prepared.revision).skipped
+
+      assert {:ok, restored} =
+               TestGoogleGrant.consent(c.workspace.id, current, "calendar-again", :calendar)
+
+      assert restored.calendar_enabled
+      assert state(restored).explicit_selection and state(restored).selected_ids == ids
+    end
   end
 
   test "shared Gmail grant publication fences stale callbacks but admits a deliberate reconnect",
@@ -250,109 +334,34 @@ defmodule Monolith.CalendarTest do
     prepared = prepare(c, c.a)
     poll(c.a, prepared.revision)
 
-    assert {:error, :reconnect} =
-             Access.accept(
+    assert {:error, :wrong_account} =
+             TestGoogleGrant.consent(
                c.workspace.id,
-               %{subject: c.a.subject, email: c.a.email},
-               "obsolete-gmail-token",
-               :gmail,
-               Ash.UUID.generate()
+               %{c.a | generation: Ash.UUID.generate()},
+               "obsolete-token"
              )
 
-    assert {:ok, "token-a"} = Access.vault().get(c.a.id)
+    assert {:ok, "token-a"} = Access.vault().get(c.a.credential_slot)
     assert state(c.a).revision == prepared.revision
 
-    disconnected =
-      Access.serial(c.a.id, fn ->
-        Mail.update_account!(
-          c.a,
-          %{expected_generation: c.a.generation, status: :disconnected},
-          actor: @owner
-        )
-      end)
+    assert {:ok, operation} = Mail.disconnect(c.a.id, actor: @owner)
 
-    {:ok, reconnected} =
-      Access.accept(
-        c.workspace.id,
-        %{subject: c.a.subject, email: c.a.email},
-        "deliberate-reconnect-token",
-        :gmail,
-        disconnected.generation
-      )
+    assert :ok =
+             Mail.DisconnectWorker.perform(%Oban.Job{
+               args: %{"operation_id" => operation.operation_id}
+             })
+
+    disconnected = Mail.get_account!(c.a.id, actor: @owner)
+    assert disconnected.status == :disconnected
+
+    assert {:ok, reconnected} =
+             TestGoogleGrant.consent(c.workspace.id, disconnected, "deliberate-reconnect-token")
 
     assert reconnected.status == :ready
     refute reconnected.calendar_enabled
     assert reconnected.generation != disconnected.generation
     assert state(reconnected) == nil
-    assert {:ok, "deliberate-reconnect-token"} = Access.vault().get(reconnected.id)
-  end
-
-  test "unbound Gmail publication cannot claim a subject that appeared after admission", c do
-    identity = %{subject: c.a.subject, email: c.a.email}
-
-    assert {:error, :reconnect} =
-             Access.accept(c.workspace.id, identity, "obsolete-add-token", :gmail, nil, :absent)
-
-    assert {:ok, "token-a"} = Access.vault().get(c.a.id)
-    new_identity = %{subject: "new-unbound-subject", email: "new-unbound@example.invalid"}
-
-    assert {:ok, added} =
-             Access.accept(c.workspace.id, new_identity, "new-add-token", :gmail, nil, :absent)
-
-    assert {:error, :reconnect} =
-             Access.accept(
-               c.workspace.id,
-               new_identity,
-               "duplicate-add-token",
-               :gmail,
-               nil,
-               :absent
-             )
-
-    assert {:ok, "new-add-token"} = Access.vault().get(added.id)
-    assert Mail.get_account!(added.id, actor: @owner).generation == added.generation
-  end
-
-  test "captured subject identity fences disconnect but permits a freshly admitted reconnect",
-       c do
-    identity = %{subject: c.a.subject, email: c.a.email}
-    captured = %{id: c.a.id, generation: c.a.generation}
-
-    assert {:error, :reconnect} =
-             Access.accept(
-               c.workspace.id,
-               identity,
-               "wrong-identity-token",
-               :gmail,
-               nil,
-               %{captured | id: c.b.id}
-             )
-
-    disconnected =
-      Access.serial(c.a.id, fn ->
-        Mail.update_account!(
-          c.a,
-          %{
-            expected_generation: c.a.generation,
-            generation: Ash.UUID.generate(),
-            status: :disconnected
-          },
-          actor: @owner
-        )
-      end)
-
-    assert {:error, :reconnect} =
-             Access.accept(c.workspace.id, identity, "old-add-token", :gmail, nil, captured)
-
-    assert {:ok, "token-a"} = Access.vault().get(c.a.id)
-    current = %{id: disconnected.id, generation: disconnected.generation}
-
-    assert {:ok, reconnected} =
-             Access.accept(c.workspace.id, identity, "fresh-add-token", :gmail, nil, current)
-
-    assert reconnected.status == :ready
-    assert reconnected.generation != disconnected.generation
-    assert {:ok, "fresh-add-token"} = Access.vault().get(reconnected.id)
+    assert {:ok, "deliberate-reconnect-token"} = Access.vault().get(reconnected.credential_slot)
   end
 
   test "per-account selected defaults, shared overrides and explicit empty selection", c do
@@ -384,13 +393,7 @@ defmodule Monolith.CalendarTest do
     displayed_generation = c.a.generation
 
     assert {:ok, current} =
-             Access.accept(
-               c.workspace.id,
-               %{subject: c.a.subject, email: c.a.email},
-               "replacement-calendar-token",
-               :calendar,
-               c.a.generation
-             )
+             TestGoogleGrant.consent(c.workspace.id, c.a, "replacement-calendar-token", :calendar)
 
     refute current.generation == displayed_generation
     prepared = prepare(c, current)
@@ -597,24 +600,22 @@ defmodule Monolith.CalendarTest do
     assert poll(c.a, revised.revision).skipped
   end
 
-  test "a received 429 cannot contaminate a reconnected account generation", c do
+  test "reconnect joins the pending Calendar request without imposing cooldown on the new grant",
+       c do
     prepared = prepare(c, c.a)
     test = self()
     Agent.update(Provider, &%{&1 | events: {:wait_error, test, :rate_limited}})
     task = Task.async(fn -> poll(c.a, prepared.revision) end)
     Sandbox.allow(Monolith.Repo, self(), task.pid)
     assert_receive {:calendar_waiting, pid}, 2000
+    monitor = Process.monitor(pid)
 
     {:ok, current} =
-      Access.accept(
-        c.workspace.id,
-        %{subject: c.a.subject, email: c.a.email},
-        "new-generation-refresh",
-        :calendar
-      )
+      TestGoogleGrant.consent(c.workspace.id, c.a, "new-generation-refresh", :calendar)
 
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _}
     fresh = prepare(c, current)
-    send(pid, :continue)
+
     assert Task.await(task).skipped
     assert state(current).revision == fresh.revision
     assert state(current).cooldown_until == nil
@@ -829,30 +830,18 @@ defmodule Monolith.CalendarTest do
     task = Task.async(fn -> poll(c.a, prepared.revision) end)
     Sandbox.allow(Monolith.Repo, self(), task.pid)
     assert_receive {:calendar_waiting, pid}, 2000
+    monitor = Process.monitor(pid)
 
-    Access.serial(c.a.id, fn ->
-      Mail.update_account!(c.a, %{expected_generation: c.a.generation, calendar_enabled: false},
-        actor: @owner
-      )
-    end)
+    assert {:ok, disabled} = TestGoogleGrant.consent(c.workspace.id, c.a, "gmail-only")
+    refute disabled.calendar_enabled
 
-    send(pid, :continue)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _}
     assert Task.await(task).skipped
     assert snapshot(c, c.a).events == []
     refute snapshot(c, c.a).enabled
 
-    current = Mail.get_account!(c.a.id, actor: @owner)
-
-    current =
-      Mail.update_account!(
-        current,
-        %{
-          expected_generation: current.generation,
-          calendar_enabled: true,
-          generation: Ash.UUID.generate()
-        },
-        actor: @owner
-      )
+    assert {:ok, current} =
+             TestGoogleGrant.consent(c.workspace.id, disabled, "calendar", :calendar)
 
     assert Calendar.poll!(c.a.id, current.generation, prepared.revision, actor: @owner).skipped
     assert snapshot(c, current).events == []

@@ -5,7 +5,7 @@ defmodule MonolithWeb.CoverageStatesLiveTest do
   import Monolith.TestSupport.BackgroundWork, only: [complete: 1]
 
   alias Monolith.{Calendar, Mail, Repo, StageDesigner, Workspaces}
-  alias Monolith.Integrations.Google.ClientCredentials
+  alias Monolith.Google
   alias Monolith.StageDesigner.{Attempt, GenerationWorker, Settings}
   alias Monolith.TestSupport.{GeminiVault, OnboardingKeychain, PNG, SceneGeneration}
 
@@ -65,7 +65,11 @@ defmodule MonolithWeb.CoverageStatesLiveTest do
       put_env(:gmail_provider, CalendarIO)
       put_env(:gmail_vault, CalendarIO)
       put_env(:calendar_provider, CalendarIO)
-      :ok = ClientCredentials.save("synthetic-ui-client", "synthetic-ui-secret")
+
+      {:ok, true} =
+        Google.save_client_credentials("synthetic-ui-client", "synthetic-ui-secret",
+          actor: @owner
+        )
     end
 
     %{conn: authenticate_owner(conn)}
@@ -344,16 +348,11 @@ defmodule MonolithWeb.CoverageStatesLiveTest do
   end
 
   defp account do
-    Mail.save_connection!(
-      %{
-        id: Ash.UUID.generate(),
-        subject: "ui-states-#{Ash.UUID.generate()}",
-        email: "studio@example.test",
-        generation: Ash.UUID.generate(),
-        calendar_enabled: true
-      },
-      actor: @owner
-    )
+    Monolith.TestGoogleGrant.create!(%{
+      subject: "ui-states-#{Ash.UUID.generate()}",
+      email: "studio@example.test",
+      calendar_enabled: true
+    })
   end
 
   defp window do

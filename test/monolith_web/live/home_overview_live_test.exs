@@ -3,18 +3,13 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
 
   import Phoenix.LiveViewTest
 
-  alias Monolith.Integrations.Google.ClientCredentials
+  alias Monolith.Google
   alias Monolith.Mail
   alias Monolith.Mail.Operations
   alias Monolith.TestSupport.BackgroundWork
   alias Monolith.Workspaces
 
   @owner %{role: :local_owner}
-
-  defmodule Vault do
-    @moduledoc false
-    def get(id), do: {:ok, "synthetic-" <> id}
-  end
 
   defmodule Provider do
     @moduledoc false
@@ -32,12 +27,13 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
     def inbox_unread(_token), do: Application.fetch_env!(:monolith, :home_test_unread)
   end
 
-  setup %{conn: conn} do
+  setup %{conn: conn} = tags do
+    {:ok, _} = Monolith.TestMail.start()
     start_supervised!(Monolith.TestSupport.OnboardingKeychain)
 
     for {key, value} <- [
           gmail_provider: Provider,
-          gmail_vault: Vault,
+          gmail_vault: Monolith.TestMailVault,
           home_test_owner: self(),
           home_test_unread: {:ok, %{total: 0, recent: 0}},
           google_client_keychain: Monolith.TestSupport.OnboardingKeychain
@@ -53,9 +49,17 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
       end)
     end
 
+    unless tags[:unconfigured_google] do
+      {:ok, true} =
+        Google.save_client_credentials("synthetic-home-client", "synthetic-home-secret",
+          actor: @owner
+        )
+    end
+
     {:ok, conn: authenticate_owner(conn)}
   end
 
+  @tag :unconfigured_google
   test "Gmail setup resolves workspace and Google prerequisites before offering account consent",
        %{
          conn: conn
@@ -77,10 +81,11 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
     render_click(view, "mail:new_connection")
     refute has_element?(view, "#gmail-connection-modal")
 
-    :ok =
-      ClientCredentials.save(
+    {:ok, true} =
+      Google.save_client_credentials(
         "synthetic-empty-google-client",
-        "synthetic-empty-google-secret"
+        "synthetic-empty-google-secret",
+        actor: @owner
       )
 
     view |> element("#gmail-google-prerequisite a") |> render_click()
@@ -146,7 +151,7 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
            |> LazyHTML.query(".home-account")
            |> Enum.count() == 3
 
-    refute has_element?(view, "#workspace-list, #mail-search, #mail-threads")
+    refute has_element?(view, "#workspace-list, .mail-search, #mail-threads")
     refute_receive {:home_fetch, _}
   end
 
@@ -157,10 +162,10 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
     view |> element("#open-home-account-#{account.id}") |> render_click()
     BackgroundWork.complete(view)
     assert_receive {:home_fetch, token}
-    assert token == "synthetic-" <> account.id
+    assert token == "synthetic-" <> account.credential_slot
     assert has_element?(view, "#home-inbox .mail-inbox-heading #mail-heading", account.email)
-    assert has_element?(view, ".mail-inbox-heading #mail-search input[aria-label='Search Gmail']")
-    assert has_element?(view, "#mail-search button[type=submit]", "Search")
+    assert has_element?(view, ".mail-inbox-heading .mail-search input[aria-label='Search Gmail']")
+    assert has_element?(view, ".mail-search button[type=submit]", "Search")
     refute has_element?(view, "#mail-panel button", "Home")
     refute has_element?(view, "#mail-panel a", "All accounts")
     assert has_element?(view, "#mail-threads", "Your inbox is empty")
@@ -210,7 +215,7 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
     Application.put_env(:monolith, :home_test_unread, {:ok, %{total: 23, recent: 7}})
     assert %{error: nil} = poll(first)
     assert_receive {:home_fetch, token}
-    assert token == "synthetic-" <> first.id
+    assert token == "synthetic-" <> first.credential_slot
 
     render_patch(view, ~p"/workspaces/#{workspace.id}")
     assert has_element?(view, "#home-count-#{first.id} .sr-only", "23 total")
@@ -275,16 +280,8 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
     assert has_element?(view, "#home-count-#{account.id} .home-count-recent b", "6")
     assert has_element?(view, "#home-health-#{account.id}", "Reconnect required")
 
-    reconnected =
-      Mail.save_connection!(
-        %{
-          id: account.id,
-          subject: account.subject,
-          email: account.email,
-          generation: Ash.UUID.generate()
-        },
-        actor: @owner
-      )
+    {:ok, reconnected} =
+      Monolith.TestGoogleGrant.consent(workspace.id, account, "synthetic-reconnected")
 
     Operations.broadcast(account.id)
     assert has_element?(view, "#home-count-#{account.id} .sr-only", "Total unavailable")
@@ -307,7 +304,7 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
 
     assert %{error: nil} = poll(reconnected)
     assert_receive {:home_fetch, token}
-    assert token == "synthetic-" <> account.id
+    assert token == "synthetic-reconnected"
     assert has_element?(view, "#home-count-#{account.id} .sr-only", "0 total")
     assert has_element?(view, "#home-count-#{account.id} .home-count-recent b", "0")
     refute_receive {:home_fetch, _}
@@ -325,7 +322,8 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
     {:ok, view, _html} = live(conn, ~p"/workspaces/#{workspace.id}")
     assert has_element?(view, "#home-count-#{account.id} .sr-only", "71 total")
 
-    assert Mail.unlink!(workspace.id, account.id, actor: @owner)
+    member = Mail.find_membership!(workspace.id, account.id, actor: @owner)
+    assert Mail.unlink!(workspace.id, account.id, member.id, actor: @owner)
     refute has_element?(view, "#mail-account-#{account.id}")
     refute has_element?(view, "#home-count-#{account.id}, #home-health-#{account.id}")
 
@@ -358,7 +356,7 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
     view |> element("#open-home-account-#{second.id}") |> render_click()
     BackgroundWork.complete(view)
     assert_receive {:home_fetch, token}
-    assert token == "synthetic-" <> second.id
+    assert token == "synthetic-" <> second.credential_slot
     assert has_element?(view, "#mail-heading", second.email)
   end
 
@@ -394,15 +392,7 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
     refute_receive {:home_fetch, _}
 
     view |> element("#home-link") |> render_click()
-    current = Mail.get_account!(account.id, actor: @owner)
-
-    Mail.update_account!(
-      current,
-      %{expected_generation: current.generation, status: :disconnected},
-      actor: @owner
-    )
-
-    Operations.broadcast(account.id)
+    assert %{local_removed: true} = Mail.disconnect!(account.id, actor: @owner)
     assert has_element?(view, "#home-empty")
     refute has_element?(view, "#home-account-#{account.id}")
   end
@@ -470,15 +460,13 @@ defmodule MonolithWeb.HomeOverviewLiveTest do
 
   defp account(name, count, recent_count \\ nil) do
     account =
-      Mail.save_connection!(
-        %{
-          id: Ash.UUID.generate(),
-          subject: "home-" <> name,
-          email: name <> "@example.test",
-          generation: Ash.UUID.generate()
-        },
-        actor: @owner
-      )
+      Monolith.TestGoogleGrant.create!(%{
+        subject: "home-" <> name,
+        email: name <> "@example.test"
+      })
+
+    :ok =
+      Monolith.TestMailVault.put(account.credential_slot, "synthetic-" <> account.credential_slot)
 
     Mail.update_account!(
       account,

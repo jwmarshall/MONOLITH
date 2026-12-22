@@ -5,6 +5,8 @@ defmodule Monolith.Owner.Session do
     data_layer: AshSqlite.DataLayer,
     authorizers: [Ash.Policy.Authorizer]
 
+  alias Monolith.Owner.Actions
+
   sqlite do
     repo Monolith.Repo
     table "owner_sessions"
@@ -19,7 +21,17 @@ defmodule Monolith.Owner.Session do
       accept [:digest, :expires_at]
     end
 
-    destroy :revoke
+    destroy :revoke do
+      require_atomic? false
+
+      change fn changeset, _ ->
+        Ash.Changeset.around_transaction(changeset, fn changeset, destroy ->
+          Actions.revoke_transition(changeset.data.digest, fn ->
+            destroy.(changeset)
+          end)
+        end)
+      end
+    end
 
     action :verify, :map do
       argument :token, :string,
@@ -27,12 +39,12 @@ defmodule Monolith.Owner.Session do
         sensitive?: true,
         constraints: [trim?: false, max_length: 128]
 
-      run {Monolith.Owner.Actions, operation: :verify}
+      run {Actions, operation: :verify}
     end
 
     action :verify_digest, :map do
       argument :digest, :string, allow_nil?: false, sensitive?: true
-      run {Monolith.Owner.Actions, operation: :verify_digest}
+      run {Actions, operation: :verify_digest}
     end
 
     action :logout, :boolean do
@@ -41,11 +53,11 @@ defmodule Monolith.Owner.Session do
         sensitive?: true,
         constraints: [trim?: false, max_length: 128]
 
-      run {Monolith.Owner.Actions, operation: :logout}
+      run {Actions, operation: :logout}
     end
 
     action :lock_all, :boolean do
-      run {Monolith.Owner.Actions, operation: :lock_all}
+      run {Actions, operation: :lock_all}
     end
   end
 

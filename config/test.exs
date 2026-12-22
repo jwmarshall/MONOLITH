@@ -25,6 +25,7 @@ config :monolith, MonolithWeb.Endpoint,
   server: false
 
 config :monolith, Oban, testing: :manual, queues: false, plugins: false
+config :monolith, :google_client_keychain, Monolith.TestGoogleClientKeychain
 
 # Print only warnings and errors during test
 config :logger, level: :warning

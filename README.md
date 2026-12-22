@@ -9,8 +9,10 @@ Google Calendar agendas, and follow GitHub pull requests, issues, and recent
 Actions runs. Workspaces bring accounts together by area of life while keeping
 each account's activity separate.
 
-- **Read-only integrations.** No sending mail, changing mailbox state, editing
-  events, or modifying repositories. Calendar requires separate, opt-in consent.
+- **Gmail is read-only until you opt in.** With a separate grant on an account, you can
+  reply, reply all, forward, or file a conversation without composing. Drafts save
+  to Gmail so you can finish in either app. See [Gmail permissions, drafts and filing](docs/GMAIL.md).
+  Calendar and GitHub remain read-only.
 - **Local, encrypted storage.** One owner, a dedicated macOS keychain, and a
   SQLCipher-encrypted SQLite database. Keep the server on loopback.
 - **A focused interface.** Your work sits in front of app-wide scenery.

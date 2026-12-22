@@ -1,5 +1,5 @@
 defmodule MonolithWeb.MailComponents do
-  @moduledoc "Read-only mail UI. Provider strings are always escaped plain text."
+  @moduledoc "Account-scoped reader, filing controls and Gmail permission surfaces."
   use MonolithWeb, :html
 
   alias Monolith.Mail.ViewData
@@ -8,6 +8,7 @@ defmodule MonolithWeb.MailComponents do
   attr :mail, :map, required: true
   attr :workspace, :map, default: nil
   attr :readouts, :list, default: []
+  attr :session_expires_at_ms, :integer, default: nil
 
   def panel(assigns) do
     # Local render assigns only; never copy provider content into the LV socket.
@@ -18,8 +19,12 @@ defmodule MonolithWeb.MailComponents do
       |> assign(:account, Enum.find(assigns.mail.accounts, &(&1.id == assigns.mail.account_id)))
       |> assign(:threads, Enum.take(Map.get(data || %{}, "threads", []), 20))
       |> assign(:messages, Map.get(data || %{}, "messages", []))
+      |> assign(:importance, Map.get(data || %{}, "importance", "unknown"))
+      |> assign(:fresh, is_map(data) && !assigns.mail.error && !assigns.mail.stale)
       |> assign(:conversation_subject, conversation_subject(data))
       |> assign(:payload_expired, assigns.mail.data_loaded && is_nil(data))
+
+    assigns = assign(assigns, :search_id, search_id(assigns.account, assigns.mail))
 
     ~H"""
     <section
@@ -31,7 +36,7 @@ defmodule MonolithWeb.MailComponents do
       ]}
       aria-labelledby={if @mail.adding, do: "directory-heading", else: "mail-heading"}
       phx-hook="MailReader"
-      data-mail-context={"#{@mail.list_key}:#{@account && @account.generation}"}
+      data-mail-context={"#{@mail.list_key}:#{@account && @account.generation}:#{@mail.workspace_id}:#{@mail.membership_instances[@mail.account_id]}"}
       data-mail-account={@mail.account_id || ""}
       data-mail-thread={@mail.thread_id || ""}
       data-mail-loaded={to_string(@mail.data_loaded && !@payload_expired)}
@@ -70,13 +75,23 @@ defmodule MonolithWeb.MailComponents do
         </div>
         <.form
           for={@mail.search_form}
-          id="mail-search"
+          id={@search_id}
           class="mail-search"
           phx-submit="mail:search"
           aria-label={"Search Gmail for #{@account.email}"}
         >
+          <input type="hidden" name="mail_search[account_id]" value={@account.id} />
+          <input type="hidden" name="mail_search[generation]" value={@account.generation} />
+          <input type="hidden" name="mail_search[origin]" value={@mail.scope} />
+          <input type="hidden" name="mail_search[workspace_id]" value={@mail.workspace_id || ""} />
+          <input
+            type="hidden"
+            name="mail_search[membership_id]"
+            value={@mail.membership_instances[@account.id] || ""}
+          />
           <.input
             field={@mail.search_form[:query]}
+            id={@search_id <> "-query"}
             type="search"
             label="Search this account"
             aria-label="Search Gmail"
@@ -123,6 +138,7 @@ defmodule MonolithWeb.MailComponents do
             :for={account <- @mail.accounts}
             :if={account.id in @mail.memberships}
             account={account}
+            membership_id={Map.fetch!(@mail.membership_instances, account.id)}
             readout={Enum.find(@readouts, &(&1.id == account.id))}
             workspace={@workspace}
             busy={!!@mail.command}
@@ -153,7 +169,13 @@ defmodule MonolithWeb.MailComponents do
               class="workspace-action workspace-action-link"
               aria-label={"Manage connection for #{@account.email}"}
             >Manage connection</.link>
-            <span class="mail-muted">Read-only</span>
+            <span class="mail-muted">{access_text(@account)}</span>
+            <.link
+              :for={{name, query} <- [{"Starred", "is:starred"}, {"Important", "is:important"}]}
+              patch={HomeNavigation.mail_path(@mail, %{query: query, page_token: nil})}
+              aria-current={@mail.query == query && "page"}
+              class="workspace-action workspace-action-link"
+            >{name}</.link>
             <span :if={@mail.command || @mail.loading} class="mail-muted">
               {if @mail.command, do: "Account update in progress.", else: "Read in progress."}
             </span>
@@ -163,6 +185,7 @@ defmodule MonolithWeb.MailComponents do
               class="workspace-action workspace-action-link"
             >First page</.link>
           </div>
+          <.permission account={@account} mail={@mail} />
           <.mail_tools mail={@mail} />
         </div>
 
@@ -214,111 +237,186 @@ defmodule MonolithWeb.MailComponents do
           :if={@mail.thread_id}
           id="mail-conversation"
           class="mail-reader"
+          data-mail-write-reader
           aria-label="Conversation"
           aria-busy={to_string(@mail.loading)}
         >
           <header class="mail-conversation-header">
             <p class="mail-eyebrow">
               <span :if={@workspace}>02 / Workspaces / {@workspace.name} / Gmail / </span>
-              {@account.email} / Read-only conversation
+              {@account.email} / {if writable?(@account),
+                do: "Conversation",
+                else: "Read-only conversation"}
             </p>
             <h1 id="mail-conversation-heading" tabindex="-1" data-workspace-heading>
               {@conversation_subject}
             </h1>
           </header>
+          <.permission account={@account} mail={@mail} />
+          <p :if={@mail.data_loaded && @fresh} class="mail-muted">
+            Conversation importance: <strong>{importance_text(@importance)}</strong>
+          </p>
+          <p :if={writable?(@account) && @mail.data_loaded && !@mail.binding} class="mail-muted">
+            Conversation actions are unavailable. Refresh to check this reader.
+          </p>
+          <.conversation_actions
+            :if={@mail.binding && writable?(@account)}
+            mail={@mail}
+            fresh={@fresh && @mail.binding_ready}
+            importance={@importance}
+            messages={@messages}
+            account={@account}
+          />
           <p :if={@mail.data_loaded && !@payload_expired && @messages == []} class="mail-empty">
             No plain-text messages are available.
           </p>
-          <details
-            :for={{message, index} <- Enum.with_index(@messages)}
-            id={"mail-message-#{message["id"]}"}
-            class="mail-message"
-            open={index == length(@messages) - 1}
-            data-mail-latest={to_string(index == length(@messages) - 1)}
-            phx-mounted={JS.ignore_attributes("open")}
-          >
-            <summary class="mail-message-summary">
-              <span class="mail-message-chevron" aria-hidden="true">›</span>
-              <span class="mail-message-sender">{present(message["from"], "(Unknown sender)")}</span>
-              <.mail_date id={"message-date-#{message["id"]}"} value={message["date"]} />
-            </summary>
-            <div class="mail-message-content">
-              <p
-                :if={present(message["subject"], "(No subject)") != @conversation_subject}
-                class="mail-message-subject"
+          <article :for={{message, index} <- Enum.with_index(@messages)} class="mail-message-row">
+            <div :if={message["draft"] != true} class="mail-message-star">
+              <button
+                :if={
+                  @mail.binding && writable?(@account) && message["draft"] == false &&
+                    is_boolean(message["starred"])
+                }
+                type="button"
+                class="workspace-action"
+                data-filing="star"
+                data-source={message["id"]}
+                data-desired={to_string(!message["starred"])}
+                disabled={!@fresh || !@mail.binding_ready}
+                aria-pressed={to_string(message["starred"])}
+                aria-label={"Star message #{index + 1}"}
               >
-                {present(message["subject"], "(No subject)")}
-              </p>
-              <details
-                id={"mail-message-details-#{message["id"]}"}
-                class="mail-message-details"
-                phx-mounted={JS.ignore_attributes("open")}
-              >
-                <summary>Show details<span class="sr-only"> for message {index + 1}</span></summary>
-                <dl class="mail-message-meta">
-                  <dt>From</dt><dd>{message["from"]}</dd>
-                  <dt>To</dt><dd>{message["to"]}</dd>
-                  <dt>Date</dt><dd>{message["date"]}</dd>
-                </dl>
-              </details>
-              <p :if={message["text"] in [nil, ""]} class="mail-muted">
-                No plain-text body. HTML email content is not displayed.
-              </p>
-              <pre :if={message["text"] not in [nil, ""]} class="mail-message-text">{message["text"]}</pre>
-              <section
-                :if={message["attachments"] not in [nil, []]}
-                class="mail-attachments"
-                aria-label={"Attachments for message #{index + 1}"}
-              >
-                <h5>Attachments</h5>
-                <ul>
-                  <li :for={attachment <- message["attachments"]} class="mail-attachment">
-                    <div class="mail-attachment-meta">
-                      <span class="mail-attachment-name">{attachment["filename"]}</span>
-                      <span class="mail-muted">
-                        {attachment["mime_type"]} · {attachment_size(attachment["size"])}
-                      </span>
-                    </div>
-                    <a
-                      :if={downloadable_attachment?(attachment["size"])}
-                      class="workspace-action"
-                      href={
-                        attachment_path(
-                          @mail.account_id,
-                          @mail.thread_id,
-                          message["id"],
-                          attachment["attachment_id"],
-                          download: true
-                        )
-                      }
-                    >Download</a>
-                    <span
-                      :if={!downloadable_attachment?(attachment["size"])}
-                      class="mail-muted"
-                    >Larger than the 5 MiB limit</span>
-                    <a
-                      :if={
-                        previewable_image?(attachment["mime_type"]) &&
-                          downloadable_attachment?(attachment["size"])
-                      }
-                      class="workspace-action"
-                      href={
-                        attachment_path(
-                          @mail.account_id,
-                          @mail.thread_id,
-                          message["id"],
-                          attachment["attachment_id"]
-                        )
-                      }
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      aria-label={"Preview image #{attachment["filename"]} (opens in a new tab)"}
-                    >Preview image<span class="sr-only"> (opens in a new tab)</span></a>
-                  </li>
-                </ul>
-              </section>
+                <.icon
+                  name={if message["starred"], do: "hero-star-solid", else: "hero-star"}
+                  class="size-4"
+                />
+              </button>
+              <span
+                :if={
+                  !(@mail.binding && writable?(@account) && message["draft"] == false &&
+                      is_boolean(message["starred"]))
+                }
+                class="mail-muted"
+              >{star_text(message)}</span>
             </div>
-          </details>
+            <details
+              id={"mail-message-#{message["id"]}"}
+              class="mail-message"
+              data-mail-message={message["id"]}
+              open={index == length(@messages) - 1}
+              data-mail-latest={to_string(index == length(@messages) - 1)}
+              phx-mounted={JS.ignore_attributes("open")}
+            >
+              <summary class="mail-message-summary">
+                <span class="mail-message-chevron" aria-hidden="true">›</span>
+                <span class="mail-message-sender">{present(message["from"], "(Unknown sender)")}</span>
+                <.mail_date id={"message-date-#{message["id"]}"} value={message["date"]} />
+              </summary>
+              <div class="mail-message-content">
+                <p
+                  :if={present(message["subject"], "(No subject)") != @conversation_subject}
+                  class="mail-message-subject"
+                >
+                  {present(message["subject"], "(No subject)")}
+                </p>
+                <details
+                  id={"mail-message-details-#{message["id"]}"}
+                  class="mail-message-details"
+                  phx-mounted={JS.ignore_attributes("open")}
+                >
+                  <summary>Show details<span class="sr-only"> for message {index + 1}</span></summary>
+                  <dl class="mail-message-meta">
+                    <dt>From</dt><dd>{message["from"]}</dd>
+                    <dt>To</dt><dd>{message["to"]}</dd>
+                    <dt>Date</dt><dd>{message["date"]}</dd>
+                  </dl>
+                </details>
+                <p :if={message["text"] in [nil, ""]} class="mail-muted">
+                  No plain-text body. HTML email content is not displayed.
+                </p>
+                <pre :if={message["text"] not in [nil, ""]} class="mail-message-text">{message["text"]}</pre>
+                <section
+                  :if={message["attachments"] not in [nil, []]}
+                  class="mail-attachments"
+                  aria-label={"Attachments for message #{index + 1}"}
+                >
+                  <h5>Attachments</h5>
+                  <ul>
+                    <li :for={attachment <- message["attachments"]} class="mail-attachment">
+                      <div class="mail-attachment-meta">
+                        <span class="mail-attachment-name">{attachment["filename"]}</span>
+                        <span class="mail-muted">
+                          {attachment["mime_type"]} · {attachment_size(attachment["size"])}
+                        </span>
+                      </div>
+                      <a
+                        :if={downloadable_attachment?(attachment["size"])}
+                        download
+                        class="workspace-action"
+                        href={
+                          attachment_path(
+                            @mail,
+                            message["id"],
+                            attachment["attachment_id"],
+                            download: true
+                          )
+                        }
+                      >Download</a>
+                      <span
+                        :if={!downloadable_attachment?(attachment["size"])}
+                        class="mail-muted"
+                      >Larger than the 5 MiB limit</span>
+                      <a
+                        :if={
+                          previewable_image?(attachment["mime_type"]) &&
+                            downloadable_attachment?(attachment["size"])
+                        }
+                        class="workspace-action"
+                        href={
+                          attachment_path(
+                            @mail,
+                            message["id"],
+                            attachment["attachment_id"]
+                          )
+                        }
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={"Preview image #{attachment["filename"]} (opens in a new tab)"}
+                      >Preview image<span class="sr-only"> (opens in a new tab)</span></a>
+                    </li>
+                  </ul>
+                </section>
+                <div
+                  :if={@mail.binding && writable?(@account) && message["draft"] == false}
+                  role="group"
+                  aria-label={"Actions for message #{index + 1}"}
+                  class="mail-actions mail-compose-actions"
+                >
+                  <button
+                    :for={
+                      {kind, label} <- [
+                        {"reply", "Reply"},
+                        {"reply_all", "Reply All"},
+                        {"forward", "Forward"}
+                      ]
+                    }
+                    type="button"
+                    class="workspace-action"
+                    data-mail-compose={kind}
+                    data-source={message["id"]}
+                    disabled={!@fresh || !@mail.binding_ready}
+                  >{label}</button>
+                </div>
+              </div>
+            </details>
+          </article>
+          <MonolithWeb.MailEditorComponent.editor
+            :if={@mail.editor_dom_id && writable?(@account)}
+            id={@mail.editor_dom_id}
+            binding={@mail.binding || ""}
+            resume_link={@mail.resume_link}
+            session_expires_at_ms={@session_expires_at_ms}
+          />
         </section>
 
         <div :if={!@mail.thread_id && @mail.next_page_token} class="mail-pagination">
@@ -331,6 +429,266 @@ defmodule MonolithWeb.MailComponents do
     </section>
     """
   end
+
+  attr :mail, :map, required: true
+  attr :account, :map, required: true
+  attr :messages, :list, required: true
+  attr :fresh, :boolean, required: true
+  attr :importance, :string, required: true
+
+  defp conversation_actions(assigns) do
+    reason = filing_unavailable(assigns.fresh, assigns.messages)
+    assigns = assign(assigns, eligible: is_nil(reason), reason: reason)
+
+    ~H"""
+    <section class="mail-conversation-actions" aria-label="Conversation actions">
+      <p :if={@reason} id="mail-filing-unavailable" class="mail-muted">{@reason}</p>
+      <div
+        class="mail-actions"
+        role="group"
+        aria-label="Organize this conversation"
+        aria-describedby={@reason && "mail-filing-unavailable"}
+      >
+        <button type="button" class="workspace-action" data-filing="labels" disabled={!@eligible}>Labels</button>
+        <button
+          :if={@importance != "all"}
+          type="button"
+          class="workspace-action"
+          data-filing="important"
+          data-desired="true"
+          disabled={!@eligible || @importance not in ["mixed", "none"]}
+        >Mark important</button>
+        <button
+          :if={@importance != "none"}
+          type="button"
+          class="workspace-action"
+          data-filing="important"
+          data-desired="false"
+          disabled={!@eligible || @importance not in ["mixed", "all"]}
+        >Mark not important</button>
+        <details id="mail-more-actions" phx-mounted={JS.ignore_attributes("open")}>
+          <summary class="workspace-action">More actions</summary>
+          <div class="mail-actions">
+            <button
+              type="button"
+              class="workspace-action"
+              data-filing="spam"
+              data-desired="true"
+              disabled={!@eligible}
+            >Mark as spam</button>
+            <button
+              type="button"
+              class="workspace-action"
+              data-filing="spam"
+              data-desired="false"
+              disabled={!@eligible}
+            >Mark not spam</button>
+            <button
+              type="button"
+              class="workspace-action workspace-action-danger"
+              data-filing="trash"
+              disabled={!@eligible}
+            >Move to Trash</button>
+          </div>
+        </details>
+      </div>
+      <div
+        id={"mail-filing-#{@mail.binding}"}
+        data-binding={@mail.binding}
+        phx-hook="MailFiling"
+        phx-update="ignore"
+      >
+        <section class="mail-label-picker" aria-label="Account labels" data-label-picker hidden>
+          <label>Find a label
+          <input
+            type="search"
+            data-label-search
+            maxlength="225"
+            autocomplete="off"
+            spellcheck="false"
+          /></label>
+          <div data-label-options class="mail-label-options"></div>
+          <button class="workspace-action" type="button" data-filing="create_apply">Create and apply label</button>
+          <button class="workspace-action" type="button" data-filing="close_labels">Close labels</button>
+        </section>
+        <p role="status" aria-live="polite" data-filing-status></p>
+        <div data-filing-recovery class="mail-actions"></div>
+      </div>
+      <details id="mail-draft-chooser" phx-mounted={JS.ignore_attributes("open")}>
+        <summary>Resume draft</summary>
+        <p :if={@mail.links_error} class="mail-muted">
+          Drafts could not be checked. Refresh this reader to try again.
+        </p>
+        <p :if={!@mail.links_error && @mail.links == []} class="mail-muted">
+          No linked draft is available here.
+        </p>
+        <ol class="mail-linked-drafts">
+          <li :for={link <- @mail.links}>
+            <button
+              type="button"
+              data-mail-compose="resume"
+              data-link={link.link_id}
+              class="workspace-action workspace-action-link"
+              disabled={!@fresh || link.disposition not in [:linked, :save_unknown]}
+            >
+              {kind_text(link.kind)} · {source_text(link.source_index)} · draft {String.slice(
+                link.link_id,
+                0,
+                8
+              )}
+            </button>
+            <span :if={link.disposition == :create_unknown} class="mail-muted">No draft ID is known. Check Drafts in Gmail.</span>
+            <span :if={link.disposition == :send_unknown} class="mail-muted">Send not confirmed — check Sent in Gmail.</span>
+          </li>
+        </ol>
+        <button
+          :if={@mail.more_links}
+          type="button"
+          class="workspace-action"
+          phx-click="mail:more_drafts"
+        >More drafts</button>
+        <button
+          :if={@mail.links_after}
+          type="button"
+          class="workspace-action"
+          phx-click="mail:first_drafts"
+        >First drafts</button>
+        <p class="mail-muted">
+          For a draft started elsewhere, <a
+            href="https://mail.google.com/mail/#drafts"
+            target="_blank"
+            rel="noopener noreferrer"
+          >check Drafts in Gmail</a>.
+          Select {@account.email} in Gmail.
+        </p>
+      </details>
+      <details
+        :if={@mail.recent != []}
+        id="mail-recent-outcomes"
+        phx-mounted={JS.ignore_attributes("open")}
+      >
+        <summary>Recent outcomes</summary>
+        <ul>
+          <li :for={attempt <- @mail.recent}>{outcome_text(attempt.kind, attempt.state)}</li>
+        </ul>
+      </details>
+    </section>
+    """
+  end
+
+  defp filing_unavailable(false, _),
+    do: "Refresh this conversation to check which messages can be organized."
+
+  defp filing_unavailable(true, messages) do
+    cond do
+      Enum.any?(messages, &(&1["draft"] == false)) ->
+        nil
+
+      Enum.any?(messages, &is_nil(&1["draft"])) ->
+        "Gmail did not confirm which messages can be organized."
+
+      true ->
+        "There is no non-draft message to organize in this conversation."
+    end
+  end
+
+  attr :account, :map, required: true
+  attr :mail, :map, required: true
+
+  defp permission(assigns) do
+    ~H"""
+    <.form
+      :if={writes_released?() && @account.status == :ready && !writable?(@account)}
+      for={%{}}
+      action="/oauth/google/start"
+      method="post"
+      class="mail-grant-form"
+    >
+      <input type="hidden" name="capability" value="write" />
+      <input
+        type="hidden"
+        name="origin"
+        value={if @mail.scope == :workspace, do: "workspace", else: "home"}
+      />
+      <input type="hidden" name="expected_account_id" value={@account.id} />
+      <input type="hidden" name="generation" value={@account.generation} />
+      <input
+        :if={@mail.thread_id && @mail.reader_return}
+        type="hidden"
+        name="reader_return"
+        value={@mail.reader_return}
+      />
+      <input
+        :if={@mail.scope == :workspace}
+        type="hidden"
+        name="workspace_id"
+        value={@mail.workspace_id}
+      />
+      <input
+        :if={@mail.scope == :workspace}
+        type="hidden"
+        name="membership_id"
+        value={@mail.membership_instances[@account.id]}
+      />
+      <p class="mail-muted">
+        Allow sending, drafts and filing for <strong>{@account.email}</strong>
+        in Home and every workspace connected to this account.
+        Google will ask you to approve this change. Filing can move conversations to Trash, not permanently delete them.
+        Declining keeps read access. Calendar permission stays separate.
+      </p>
+      <p :if={@mail.thread_id && !@mail.reader_return} class="mail-muted">
+        Load this conversation before enabling Gmail actions here.
+      </p>
+      <button
+        class="workspace-action"
+        type="submit"
+        disabled={
+          !!@mail.command || !!@mail.credential_check || (@mail.thread_id && !@mail.reader_return)
+        }
+      >Enable Gmail actions</button>
+    </.form>
+    """
+  end
+
+  defp search_id(nil, _), do: nil
+
+  defp search_id(account, mail) do
+    "mail-search-#{account.id}-#{account.generation}-#{mail.scope}-#{mail.workspace_id}-#{mail.membership_instances[account.id]}"
+  end
+
+  defp writes_released?, do: Application.get_env(:monolith, :gmail_writes_enabled, false) === true
+
+  defp writable?(account),
+    do:
+      writes_released?() && account.status == :ready &&
+        Map.get(account, :write_enabled, false) === true
+
+  defp access_text(account),
+    do: if(writable?(account), do: "Reading and actions", else: "Read-only")
+
+  defp importance_text("all"), do: "Important"
+  defp importance_text("none"), do: "Not important"
+  defp importance_text("mixed"), do: "Mixed"
+  defp importance_text("not_applicable"), do: "Not applicable"
+  defp importance_text(_), do: "Unknown"
+  defp star_text(%{"draft" => false, "starred" => true}), do: "Starred"
+  defp star_text(%{"draft" => false, "starred" => false}), do: "Not starred"
+  defp star_text(_), do: "Star unknown"
+  defp source_text(nil), do: "Earlier message"
+  defp source_text(index), do: "Message #{index + 1}"
+  defp kind_text(kind), do: kind |> to_string() |> String.replace("_", " ") |> String.capitalize()
+  defp outcome_text(:send, :unknown), do: "Send not confirmed — check Sent in Gmail."
+
+  defp outcome_text(:create, :unknown),
+    do: "Draft creation not confirmed. No draft ID is known — check Drafts in Gmail."
+
+  defp outcome_text(kind, :confirmed), do: "#{kind_text(kind)}: confirmed by Gmail"
+  defp outcome_text(kind, :unknown), do: "#{kind_text(kind)}: not confirmed — check Gmail"
+
+  defp outcome_text(kind, state) when state in [:preparing, :queued, :claimed, :blocked],
+    do: "#{kind_text(kind)}: pending"
+
+  defp outcome_text(kind, _), do: "#{kind_text(kind)}: not completed"
 
   attr :mail, :map, required: true
 
@@ -373,6 +731,7 @@ defmodule MonolithWeb.MailComponents do
 
   attr :account, :map, required: true
   attr :readout, :map, default: nil
+  attr :membership_id, :string, required: true
   attr :workspace, :map, required: true
   attr :busy, :boolean, required: true
 
@@ -415,6 +774,8 @@ defmodule MonolithWeb.MailComponents do
           class="workspace-action workspace-action-danger"
           phx-click={JS.push("mail:detach") |> JS.focus(to: "#mail-heading")}
           phx-value-id={@account.id}
+          phx-value-workspace_id={@workspace.id}
+          phx-value-membership_id={@membership_id}
           aria-label={"Remove #{@account.email} from #{@workspace.name}"}
           disabled={@busy}
         >Remove from workspace</button>
@@ -464,6 +825,7 @@ defmodule MonolithWeb.MailComponents do
           class="workspace-action"
           phx-click={JS.push("mail:attach") |> JS.focus(to: "#directory-heading")}
           phx-value-id={account.id}
+          phx-value-workspace_id={@workspace.id}
           disabled={!!@mail.command}
         >
           Add to workspace
@@ -481,7 +843,7 @@ defmodule MonolithWeb.MailComponents do
       <div class="mail-connect">
         <.connect workspace={@workspace} busy={!!@mail.command} />
         <p class="mail-muted">
-          Read-only Gmail. Reusable across workspaces.
+          Connect with read-only Gmail access. Reuse the account across workspaces.
         </p>
       </div>
     </section>
@@ -573,7 +935,7 @@ defmodule MonolithWeb.MailComponents do
         </div>
       </div>
       <p :if={@mail.accounts != []} class="mail-muted">
-        Read-only · Separate inboxes
+        Separate inboxes · Permissions apply per account
       </p>
       <p :if={@mail.notice} id="mail-notice" class="mail-notice" role="status">{@mail.notice}</p>
       <div :if={@mail.directory_error} class="mail-notice" role="alert">
@@ -590,7 +952,7 @@ defmodule MonolithWeb.MailComponents do
           <header class="connection-card-head">
             <div class="mail-account-identity">
               <h4 id={"connection-email-#{account.id}"}>{account.email}</h4>
-              <p class="identity mail-muted">Gmail · Read-only</p>
+              <p class="identity mail-muted">Gmail · {access_text(account)}</p>
             </div>
             <p class={[
               "mail-muted",
@@ -600,6 +962,7 @@ defmodule MonolithWeb.MailComponents do
             </p>
           </header>
           <.connection_memberships readout={Enum.find(@readouts, &(&1.id == account.id))} />
+          <.permission mail={@mail} account={account} />
           <div class="mail-actions">
             <button
               :if={account.status != :disconnected}
@@ -820,6 +1183,9 @@ defmodule MonolithWeb.MailComponents do
         >Google connections</.link>.
         Connecting here requests read-only Gmail access for the selected account.
       </p>
+      <p :if={@account} class="mail-muted">
+        Reconnecting requests read-only Gmail access. Enable optional Gmail actions and Calendar separately afterward.
+      </p>
       <.input
         :if={@workspace}
         field={@form[:workspace_id]}
@@ -929,11 +1295,20 @@ defmodule MonolithWeb.MailComponents do
   defp downloadable_attachment?(size),
     do: is_integer(size) and size >= 0 and (size == 0 or size <= 5 * 1024 * 1024)
 
-  defp attachment_path(account, thread, message, attachment, opts \\ []) do
+  defp attachment_path(mail, message, attachment, opts \\ []) do
     path =
-      "/accounts/#{account}/mail/threads/#{thread}/messages/#{message}/attachments/#{attachment}"
+      ~p"/accounts/#{mail.account_id}/mail/threads/#{mail.thread_id}/messages/#{message}/attachments/#{attachment}"
 
-    if Keyword.get(opts, :download, false), do: path <> "?download=1", else: path
+    mode = if Keyword.get(opts, :download, false), do: [download: 1], else: []
+
+    query =
+      if mail.scope == :workspace,
+        do:
+          mode ++
+            [workspace: mail.workspace_id, membership: mail.membership_instances[mail.account_id]],
+        else: mode
+
+    if query == [], do: path, else: path <> "?" <> URI.encode_query(query)
   end
 
   defp account_status(%{status: :disconnected, last_error: :keychain}),

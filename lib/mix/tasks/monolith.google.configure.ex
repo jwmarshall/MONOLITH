@@ -3,7 +3,7 @@ defmodule Mix.Tasks.Monolith.Google.Configure do
   @moduledoc "Terminal-only configuration. No credential arguments or provider requests."
   use Mix.Task
 
-  alias Monolith.Integrations.Google.ClientCredentials
+  alias Monolith.Google.Credentials
   alias Monolith.Security.Vault
 
   @impl true
@@ -38,7 +38,7 @@ defmodule Mix.Tasks.Monolith.Google.Configure do
         client_id = prompt("Google OAuth client ID: ")
         client_secret = prompt("Google OAuth client secret: ")
 
-        case ClientCredentials.save(client_id, client_secret) do
+        case Credentials.install_stopped(client_id, client_secret) do
           :ok ->
             Mix.shell().info(
               "Google OAuth client credentials stored locally. Vault locked on exit."

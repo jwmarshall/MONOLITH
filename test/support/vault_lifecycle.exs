@@ -31,7 +31,7 @@ Application.put_env(
   Oban,
   Keyword.merge(Application.fetch_env!(:monolith, Oban),
     testing: :disabled,
-    queues: [gmail: 1, gemini: 1],
+    queues: [gmail: 1, gmail_media: 1, gemini: 1],
     plugins: []
   )
 )
@@ -95,6 +95,26 @@ defmodule Monolith.SyntheticVaultHeartbeat do
   def perform(%Oban.Job{args: %{"tag" => tag}}) do
     send(Process.whereis(:monolith_vault_observer), {:heartbeat, tag})
     :ok
+  end
+end
+
+defmodule Monolith.SyntheticMediaJob do
+  use Oban.Worker, queue: :gmail_media, max_attempts: 1
+  alias Monolith.Security.Vault
+
+  @impl true
+  def perform(%Oban.Job{args: %{"tag" => tag}}) do
+    observer = Process.whereis(:monolith_vault_observer)
+    send(observer, {:media_job_ready, tag, self(), Vault.open?()})
+
+    receive do
+      {:run_synthetic_media, run} ->
+        result = run.()
+        send(observer, {:media_job_result, tag, result})
+        :ok
+    after
+      5_000 -> {:error, :no_fixture}
+    end
   end
 end
 
@@ -180,10 +200,14 @@ end
 defmodule Monolith.SyntheticVaultScenario do
   import ExUnit.Assertions
 
+  alias Monolith.Google.DispatchGate
   alias Monolith.Integrations.Google
+  alias Monolith.Mail.WriteRecovery
+  alias Monolith.Owner.Actions
   alias Monolith.Security.Vault
   alias Monolith.StageDesigner
   alias Monolith.StageDesigner.{Attempt, Generation, GenerationWorker}
+  alias Monolith.TestGoogleWire, as: Wire
 
   # Recovery also uses :gemini and may have old start observations across Lock.
   # Readiness evidence must identify the actual paid-submission attempt.
@@ -211,9 +235,32 @@ defmodule Monolith.SyntheticVaultScenario do
 
     observer = self()
 
+    workspace =
+      Monolith.Workspaces.create_workspace!("Synthetic #{tag}", actor: %{role: :local_owner})
+
+    digest = Actions.digest(Ash.UUID.generate())
+
+    Monolith.Owner.issue_session!(digest, DateTime.add(DateTime.utc_now(), 60),
+      actor: %{role: :owner_auth_service}
+    )
+
+    epoch = Ash.get!(Monolith.Google.ClientState, 1, actor: %{role: :google_authority}).epoch
+
+    binding = %{
+      account_id: nil,
+      generation: nil,
+      workspace_id: workspace.id,
+      membership_id: nil,
+      origin: :connections,
+      capability: :gmail,
+      client_epoch: epoch,
+      session_digest: digest
+    }
+
     spawn(fn ->
       Process.flag(:trap_exit, true)
-      send(observer, {:google_finished, tag, exchange()})
+      result = DispatchGate.oauth(binding, &exchange/0)
+      send(observer, {:google_finished, tag, result})
     end)
   end
 
@@ -223,6 +270,30 @@ defmodule Monolith.SyntheticVaultScenario do
       String.duplicate("v", 43),
       "http://localhost:4000/oauth/google/callback"
     )
+  end
+
+  def media(phase) do
+    tag = Ash.UUID.generate()
+    digest = Actions.digest(tag)
+
+    Monolith.Owner.issue_session!(digest, DateTime.add(DateTime.utc_now(), 180),
+      actor: %{role: :owner_auth_service}
+    )
+
+    {_account, scope} = Wire.linked(digest)
+    Wire.reusable_grant()
+    {:ok, _} = Oban.insert(Monolith.SyntheticMediaJob.new(%{tag: tag}))
+    assert_receive {:media_job_ready, ^tag, worker, true}, 10_000
+    assert %{limit: 1} = Oban.check_queue(queue: :gmail_media)
+    Wire.pending_send(scope, phase, &Application.put_env(:monolith, &1, &2), worker)
+  end
+
+  def recovered_media(wire) do
+    Wire.assert_joined(wire)
+    assert :ok = WriteRecovery.sweep()
+    assert %{state: :unknown} = Monolith.TestMailWrite.attempt(wire.attempt_id)
+    refute_receive {:terminal_put, _}, 100
+    refute_receive {:media_job_result, _, {:ok, _}}, 0
   end
 
   def pause_gemini do
@@ -310,6 +381,13 @@ end
 
 {:ok, _} = Monolith.SyntheticNativeStore.start_link()
 Application.put_env(:monolith, :vault_keychain, Monolith.SyntheticNativeStore)
+{:ok, _} = Monolith.TestMail.start()
+Application.put_env(:monolith, :google_client_keychain, Monolith.TestGoogleWire.Client)
+Monolith.TestGoogleWire.Client.seed()
+Application.put_env(:monolith, :gmail_provider, Monolith.TestGoogle)
+Application.put_env(:monolith, :gmail_vault, Monolith.TestMailVault)
+Application.put_env(:monolith, :mail_write_provider, Monolith.Integrations.Google.MailWriter)
+Application.put_env(:monolith, :gmail_writes_enabled, true)
 Application.put_env(:monolith, :google_client_credentials, Monolith.SyntheticGoogleCredentials)
 Application.put_env(:monolith, :gemini_vault, Monolith.SyntheticGeminiCredentials)
 Process.register(self(), :monolith_vault_observer)
@@ -404,6 +482,9 @@ assert {:ok, _} =
          Vault.setup(password, fn -> Owner.Actions.configure_or_authenticate(password) end)
 
 assert {:ok, original_credential} = Owner.read_credential(actor: %{role: :owner_auth_service})
+assert Vault.dispatch_epoch() == false
+assert {:error, _} = Scenario.exchange()
+refute_receive {:google_transport, _, _}
 assert {:ok, true} = Vault.lock()
 Supervisor.stop(maintenance)
 
@@ -564,6 +645,32 @@ refute_receive {:google_published, :explicit_lock}, 100
 assert {:error, :locked} = Scenario.exchange()
 refute_receive {:google_transport, _, _}, 100
 assert {:ok, _} = Owner.unlock(password, "after-google-lock")
+
+# A claimed final PUT on the real single-concurrency media queue cannot
+# survive either close path. No response on the loopback socket is success.
+for phase <- [:before, :during], boundary <- [:explicit_lock, :native_failure, :gate_crash] do
+  wire = Scenario.media(phase)
+
+  case boundary do
+    :explicit_lock ->
+      assert {:ok, true} = Owner.lock_all(actor: %{role: :local_owner})
+
+    :gate_crash ->
+      Process.exit(Process.whereis(Monolith.Google.DispatchGate), :kill)
+      assert Scenario.await(fn -> not Vault.open?() end)
+      assert %{mode: :locked, runtime: nil} = :sys.get_state(Vault, 25_000)
+
+    :native_failure ->
+      assert {:ok, _} = Oban.insert(Monolith.SyntheticKeychainFailureJob.new(%{}))
+      assert_receive {:keychain_failure_job, _}, 10_000
+      assert Scenario.await(fn -> not Vault.open?() end)
+      assert %{mode: :locked, runtime: nil} = :sys.get_state(Vault, 25_000)
+  end
+
+  refute Process.alive?(wire.owner)
+  assert {:ok, _} = Owner.unlock(password, "after-#{phase}-#{boundary}")
+  Scenario.recovered_media(wire)
+end
 
 # Missing optional credentials and invalid local input do not imply lost
 # keychain authorization, and must not log the owner out.
@@ -808,6 +915,7 @@ assert_receive {:shutdown_job_started, old_job}, 10_000
 Scenario.google_request(:manager_restart)
 assert_receive {:google_transport, :manager_restart, old_google}, 10_000
 old_google_ref = Process.monitor(old_google)
+restart_wire = Scenario.media(:during)
 observer = self()
 
 holder =
@@ -843,6 +951,7 @@ assert is_nil(Oban.Registry.whereis(Oban))
 send(old_google, :publish)
 send(holder, :publish)
 assert {:ok, before_restart} = Owner.unlock(password, "after-abrupt-manager-restart")
+Scenario.recovered_media(restart_wire)
 refute_receive {:google_published, :manager_restart}, 100
 refute_receive :stale_holder_published, 100
 

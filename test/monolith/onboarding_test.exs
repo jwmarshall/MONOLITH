@@ -1,7 +1,7 @@
 defmodule Monolith.OnboardingTest do
   use Monolith.DataCase, async: false
 
-  alias Monolith.Integrations.Google.ClientCredentials
+  alias Monolith.Google.Credentials
   alias Monolith.{Mail, Onboarding, Workspaces}
   alias Monolith.TestSupport.OnboardingKeychain
 
@@ -153,7 +153,7 @@ defmodule Monolith.OnboardingTest do
     assert {:ok, %{id: ^id, name: "Kept"}} = Onboarding.workspace(@owner)
   end
 
-  test "credential action owns direct bounded keychain storage but never provider verification" do
+  test "saving client credentials selects a readable client without contacting Google" do
     assert {:error, _} = Onboarding.save_credentials("synthetic-client", "synthetic-secret")
     assert OnboardingKeychain.writes() == 0
     assert {:ok, _} = Onboarding.save_workspace("Google setup", @owner)
@@ -162,7 +162,7 @@ defmodule Monolith.OnboardingTest do
              Onboarding.save_credentials("synthetic-client", "synthetic-secret", @owner)
 
     assert {:ok, %{client_id: "synthetic-client", client_secret: "synthetic-secret"}} =
-             ClientCredentials.read()
+             Credentials.read()
 
     assert {:ok, %{step: :connect, credentials_saved: true}} = Onboarding.progress(@owner)
     assert {:ok, nil} = Onboarding.connection(@owner)
@@ -250,14 +250,11 @@ defmodule Monolith.OnboardingTest do
     other = Workspaces.create_workspace!("Other fixture workspace", @owner)
 
     account =
-      Mail.save_connection!(
-        %{
-          subject: "synthetic-subject",
-          email: "synthetic@example.invalid",
-          generation: Ash.UUID.generate()
-        },
-        @owner
-      )
+      Monolith.TestGoogleGrant.create!(%{
+        subject: "synthetic-subject",
+        email: "synthetic@example.invalid",
+        generation: Ash.UUID.generate()
+      })
 
     Mail.attach_account!(%{workspace_id: other.id, account_id: account.id}, @owner)
     assert {:ok, nil} = Onboarding.connection(@owner)
@@ -286,15 +283,33 @@ defmodule Monolith.OnboardingTest do
     assert {:ok, %{step: :complete}} = Onboarding.skip(:calendar, @owner)
     assert {:ok, %{id: ^id, calendar_enabled: false}} = Onboarding.connection(@owner)
 
-    account =
-      Mail.update_account!(
-        account,
-        %{expected_generation: account.generation, calendar_enabled: true},
-        @owner
-      )
+    assert {:ok, true} =
+             Onboarding.save_credentials("synthetic-client", "synthetic-secret", @owner)
+
+    assert {:ok, %{id: ^id, status: :reconnect, calendar_enabled: false}} =
+             Onboarding.connection(@owner)
+
+    assert {:ok, _operation} = Mail.disconnect(account.id, @owner)
+    assert {:ok, nil} = Onboarding.connection(@owner)
+    assert OnboardingKeychain.calls() == []
+  end
+
+  test "skipping optional steps preserves the selected grant and its client configuration" do
+    assert {:ok, %{workspace_id: workspace_id}} = Onboarding.save_workspace("Chosen", @owner)
 
     assert {:ok, true} =
              Onboarding.save_credentials("synthetic-client", "synthetic-secret", @owner)
+
+    account =
+      Monolith.TestGoogleGrant.create!(%{
+        subject: "calendar-subject",
+        email: "calendar@example.invalid",
+        calendar_enabled: true,
+        generation: Ash.UUID.generate()
+      })
+
+    Mail.attach_account!(%{workspace_id: workspace_id, account_id: account.id}, @owner)
+    %{id: id, generation: generation} = account
 
     writes = OnboardingKeychain.writes()
 
@@ -308,25 +323,10 @@ defmodule Monolith.OnboardingTest do
     end
 
     assert {:ok, %{client_id: "synthetic-client", client_secret: "synthetic-secret"}} =
-             ClientCredentials.read()
+             Credentials.read()
 
     assert {:ok, %{id: ^id, calendar_enabled: true}} = Onboarding.connection(@owner)
 
-    Mail.update_account!(
-      account,
-      %{expected_generation: account.generation, status: :reconnect},
-      @owner
-    )
-
-    assert {:ok, %{status: :reconnect}} = Onboarding.connection(@owner)
-
-    Mail.update_account!(
-      account,
-      %{expected_generation: account.generation, status: :disconnected},
-      @owner
-    )
-
-    assert {:ok, nil} = Onboarding.connection(@owner)
     assert OnboardingKeychain.calls() == []
   end
 end

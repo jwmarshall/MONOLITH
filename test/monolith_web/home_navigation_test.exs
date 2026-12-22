@@ -65,6 +65,50 @@ defmodule MonolithWeb.HomeNavigationTest do
     assert HomeNavigation.path(provider) == "/connections/calendar"
   end
 
+  test "draft history contains only the opaque link and exact workspace membership; list navigation drops both" do
+    params = %{
+      "workspace_id" => Ash.UUID.generate(),
+      "account_id" => Ash.UUID.generate(),
+      "thread_id" => "original-thread",
+      "draft" => Ash.UUID.generate(),
+      "membership" => Ash.UUID.generate(),
+      "q" => "private-sentinel",
+      "page_token" => "private-token"
+    }
+
+    assert {:ok, reader} = HomeNavigation.destination(:workspace_thread, params)
+    uri = URI.parse(HomeNavigation.path(reader))
+    assert URI.decode_query(uri.query) == Map.take(params, ["draft", "membership"])
+    assert is_nil(reader.query) && is_nil(reader.page_token)
+    mail = Map.put(reader, :scope, :workspace)
+    assert is_nil(URI.parse(HomeNavigation.mail_path(mail, %{thread_id: nil})).query)
+    local_mail = Map.merge(mail, %{query: "is:starred", page_token: "previous-page"})
+    assert HomeNavigation.mail_path(local_mail) == HomeNavigation.mail_path(mail)
+    back = HomeNavigation.mail_path(local_mail, %{thread_id: nil})
+
+    assert URI.decode_query(URI.parse(back).query) == %{
+             "q" => "is:starred",
+             "page_token" => "previous-page"
+           }
+
+    refute HomeNavigation.mail_path(mail, %{thread_id: "another-thread"}) =~ params["draft"]
+
+    assert :error =
+             HomeNavigation.destination(:workspace_thread, Map.delete(params, "membership"))
+
+    assert :error =
+             HomeNavigation.destination(
+               :thread,
+               Map.put(params, "draft", "recipient@example.test")
+             )
+
+    assert :error = HomeNavigation.destination(:thread, params)
+    assert {:ok, home} = HomeNavigation.destination(:thread, Map.delete(params, "membership"))
+
+    assert URI.decode_query(URI.parse(HomeNavigation.path(home)).query) ==
+             Map.take(params, ["draft"])
+  end
+
   test "Settings children have strict canonical destinations and reset their projection" do
     socket = %Phoenix.LiveView.Socket{assigns: %{__changed__: %{}}}
 

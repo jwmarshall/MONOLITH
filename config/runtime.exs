@@ -28,6 +28,14 @@ config :monolith, MonolithWeb.Endpoint,
 config :monolith, :gmail,
   redirect_uri: "http://localhost:#{System.get_env("PORT", "4321")}/oauth/google/callback"
 
+# Deployment gate only; each Google connection still needs its own explicit grant.
+# Setting the switch to false blocks new write consent and dispatch without disabling reads.
+if config_env() != :test do
+  config :monolith,
+         :gmail_writes_enabled,
+         System.get_env("MONOLITH_GMAIL_WRITES_ENABLED", "true") == "true"
+end
+
 config :monolith,
        :github_callback_url,
        "http://localhost:#{System.get_env("PORT", "4321")}/auth/github/callback"

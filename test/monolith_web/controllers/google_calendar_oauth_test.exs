@@ -1,10 +1,12 @@
 defmodule MonolithWeb.GoogleCalendarOAuthTest do
   use MonolithWeb.ConnCase
-  alias Monolith.Google.Access
   alias Monolith.Mail.{DisconnectWorker, OAuth}
+  alias Monolith.TestGoogleGrant
   alias Monolith.TestSupport.OAuthJobs
   @owner %{role: :local_owner}
   @scopes [
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
     "https://www.googleapis.com/auth/calendar.events.readonly"
@@ -26,9 +28,12 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
       Monolith.TestMail.record(:exchange)
 
       case Monolith.TestMail.result() do
-        {:logout, session, tokens} ->
-          Monolith.Owner.logout!(session)
-          {:ok, tokens}
+        {:pause, owner, tokens} ->
+          send(owner, {:exchange_waiting, self()})
+
+          receive do
+            :continue -> {:ok, tokens}
+          end
 
         result ->
           result
@@ -37,57 +42,37 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
 
     def revoke(_), do: :ok
 
-    def identity(_) do
-      Monolith.TestMail.record(:identity)
-
-      owner =
-        Agent.get_and_update(Monolith.TestMail, fn state ->
-          {Map.get(state, :identity_race_owner), Map.delete(state, :identity_race_owner)}
-        end)
-
-      if owner do
-        send(owner, {:identity_waiting, self()})
-
-        receive do
-          :continue -> :ok
-        end
-      end
-
-      {:ok, %{subject: "calendar-sub", email: "calendar@example.invalid"}}
+    def identity("synthetic-access" = token) do
+      Monolith.TestMail.record({:identity, token})
+      {:ok, identity_for(:exchange_identity)}
     end
 
-    def refresh(token) do
+    def identity("proof-access" = token) do
+      Monolith.TestMail.record({:identity, token})
+      {:ok, identity_for(:proof_identity)}
+    end
+
+    defp identity_for(key) do
+      Agent.get(Monolith.TestMail, fn state ->
+        Map.get(state, key, %{subject: "calendar-sub", email: "calendar@example.invalid"})
+      end)
+    end
+
+    def refresh(token) when token in ["prior-refresh", "rotated-refresh"] do
       Monolith.TestMail.record({:refresh, token})
-      {:ok, %{access_token: "rotated-access", refresh_token: "rotated-refresh"}}
-    end
-  end
 
-  defmodule PausingVault do
-    def get(id) do
-      snapshot = Monolith.TestMailVault.get(id)
+      case Agent.get(Monolith.TestMail, &Map.fetch!(&1, :proof_response)) do
+        {:pause, owner, tokens} ->
+          send(owner, {:proof_waiting, self()})
 
-      owner =
-        Agent.get_and_update(Monolith.TestMail, fn state ->
-          {Map.get(state, :calendar_race_owner), Map.delete(state, :calendar_race_owner)}
-        end)
+          receive do
+            :continue -> {:ok, tokens}
+          end
 
-      if owner do
-        send(owner, {:credential_read, self()})
-
-        receive do
-          :continue -> snapshot
-        end
-      else
-        snapshot
+        tokens ->
+          {:ok, tokens}
       end
     end
-
-    def put(id, token) do
-      Monolith.TestMail.record({:vault_put, id})
-      Monolith.TestMailVault.put(id, token)
-    end
-
-    defdelegate delete(id), to: Monolith.TestMailVault
   end
 
   setup %{conn: conn} do
@@ -117,13 +102,14 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
     workspace = Monolith.Workspaces.get_workspace!(workspace_id, actor: @owner)
 
     {:ok, account} =
-      Access.accept(
+      TestGoogleGrant.accept(
         workspace.id,
         %{subject: "calendar-sub", email: "calendar@example.invalid"},
         "prior-refresh"
       )
 
     Monolith.TestMail.response({:ok, tokens()})
+    Agent.update(Monolith.TestMail, &Map.put(&1, :proof_response, proof_tokens()))
     %{conn: conn, workspace: workspace, account: account}
   end
 
@@ -188,7 +174,9 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
     assert redirected_to(response, 303) == "/connections/calendar?calendar=connected"
     assert {:ok, saved} = Monolith.Mail.get_account(account.id, actor: @owner)
     assert saved.calendar_enabled
-    assert {:ok, "new-refresh"} = Monolith.TestMailVault.get(account.id)
+    assert saved.credential_slot != account.credential_slot
+    assert {:ok, "new-refresh"} = Monolith.TestMailVault.get(saved.credential_slot)
+    assert {:error, :not_found} = Monolith.TestMailVault.get(account.credential_slot)
     assert [only] = Monolith.Mail.list_accounts!(actor: @owner)
     assert only.id == account.id
   end
@@ -222,7 +210,7 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
     assert saved.calendar_enabled
     assert saved.subject == account.subject
     assert saved.status == account.status
-    assert {:ok, "new-refresh"} = Monolith.TestMailVault.get(account.id)
+    assert {:ok, "new-refresh"} = Monolith.TestMailVault.get(saved.credential_slot)
     assert [only] = Monolith.Mail.list_accounts!(actor: @owner)
     assert only.id == account.id
 
@@ -266,7 +254,7 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
     assert {:ok, saved} = Monolith.Mail.get_account(account.id, actor: @owner)
     assert saved.generation == account.generation
     refute saved.calendar_enabled
-    assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.id)
+    assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.credential_slot)
   end
 
   test "setup Calendar denial and missing scopes keep Gmail intact and return to the guide", %{
@@ -308,13 +296,13 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
       assert saved.status == account.status
       assert saved.generation == account.generation
       refute saved.calendar_enabled
-      assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.id)
+      assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.credential_slot)
       assert {:error, :invalid_state} = OAuth.cancel(state, session)
 
       if result == :denied, do: refute(:exchange in Monolith.TestMail.calls())
     end
 
-    refute :identity in Monolith.TestMail.calls()
+    refute Enum.any?(Monolith.TestMail.calls(), &match?({:identity, _}, &1))
     assert [only] = Monolith.Mail.list_accounts!(actor: @owner)
     assert only.id == account.id
   end
@@ -345,7 +333,7 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
     assert redirected_to(response) == "/onboarding/calendar?notice=calendar_failed"
     assert {:ok, saved} = Monolith.Mail.get_account(account.id, actor: @owner)
     refute saved.calendar_enabled
-    assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.id)
+    assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.credential_slot)
   end
 
   test "Calendar origin belongs to each attempt, never callback params or another attempt", %{
@@ -424,12 +412,7 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
         :onboarding
       )
 
-    {:ok, current} =
-      Access.accept(
-        w.id,
-        %{subject: account.subject, email: account.email},
-        "reconnected-refresh"
-      )
+    current = gmail_reconnect(conn, w, account)
 
     response = OAuthJobs.get(conn, callback_url(state))
     assert redirected_to(response, 303) == "/onboarding/calendar?notice=calendar_failed"
@@ -437,7 +420,7 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
     assert {:ok, saved} = Monolith.Mail.get_account(account.id, actor: @owner)
     assert saved.generation == current.generation
     refute saved.calendar_enabled
-    assert {:ok, "reconnected-refresh"} = Monolith.TestMailVault.get(account.id)
+    assert {:ok, "reconnected-refresh"} = Monolith.TestMailVault.get(current.credential_slot)
   end
 
   test "setup Calendar rechecks the owner session before consent is saved", %{
@@ -447,18 +430,15 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
   } do
     assert {:ok, %{step: :calendar}} = Monolith.Onboarding.continue(:connect, actor: @owner)
     session = get_session(conn, :owner_session_token)
-    Monolith.TestMail.response({:logout, session, tokens()})
 
     {:ok, state, _} =
       OAuth.begin(w.id, session, account.id, :calendar, account.generation, :onboarding)
 
-    response = OAuthJobs.get(conn, callback_url(state))
-    assert redirected_to(response, 303) == "/onboarding/calendar?notice=calendar_failed"
+    response = logout_during_exchange(conn, state)
+    # A revoked session must not receive even the origin-specific return context.
+    assert_failure(response, "session", "unavailable")
     assert {:ok, %{step: :calendar}} = Monolith.Onboarding.progress(actor: @owner)
-    assert {:ok, saved} = Monolith.Mail.get_account(account.id, actor: @owner)
-    assert saved.generation == account.generation
-    refute saved.calendar_enabled
-    assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.id)
+    assert_interrupted_grant(account)
   end
 
   test "missing or partial returned scopes fail before identity, vault writes or persistence", %{
@@ -466,25 +446,25 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
     workspace: w,
     account: account
   } do
-    for scopes <- [nil, [], tl(@scopes), List.delete_at(@scopes, 1), List.delete_at(@scopes, 2)] do
+    for scopes <- [nil, []] ++ Enum.map(@scopes, &List.delete(@scopes, &1)) do
       token =
         if is_nil(scopes), do: Map.delete(tokens(), :scopes), else: %{tokens() | scopes: scopes}
 
       Monolith.TestMail.response({:ok, token})
       response = callback(conn, w.id, account.id)
       assert_failure(response, "consent", "forbidden")
-      assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.id)
+      assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.credential_slot)
       assert {:ok, unchanged} = Monolith.Mail.get_account(account.id, actor: @owner)
       assert unchanged.generation == account.generation
       refute unchanged.calendar_enabled
     end
 
-    refute :identity in Monolith.TestMail.calls()
+    refute Enum.any?(Monolith.TestMail.calls(), &match?({:identity, _}, &1))
   end
 
   test "Calendar callback cannot select a different Google identity", %{conn: conn, workspace: w} do
     {:ok, other} =
-      Access.accept(
+      TestGoogleGrant.accept(
         w.id,
         %{subject: "other-sub", email: "other@example.invalid"},
         "other-refresh"
@@ -492,7 +472,7 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
 
     response = callback(conn, w.id, other.id)
     assert_failure(response, "account_binding", "wrong_account")
-    assert {:ok, "other-refresh"} = Monolith.TestMailVault.get(other.id)
+    assert {:ok, "other-refresh"} = Monolith.TestMailVault.get(other.credential_slot)
   end
 
   test "Calendar callback rechecks owner session after exchange before persisting", %{
@@ -500,10 +480,11 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
     workspace: w,
     account: account
   } do
-    Monolith.TestMail.response({:logout, get_session(conn, :owner_session_token), tokens()})
-    response = callback(conn, w.id, account.id)
+    session = get_session(conn, :owner_session_token)
+    {:ok, state, _} = OAuth.begin(w.id, session, account.id, :calendar, account.generation)
+    response = logout_during_exchange(conn, state)
     assert_failure(response, "session", "unavailable")
-    assert {:ok, "prior-refresh"} = Monolith.TestMailVault.get(account.id)
+    assert_interrupted_grant(account)
   end
 
   test "Calendar attempt is session bound and one use", %{
@@ -524,13 +505,10 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
 
   test "Gmail reconnect disables Calendar locally even if returned token still includes Calendar scopes",
        %{conn: conn, workspace: w, account: account} do
-    {:ok, current} =
-      Access.accept(
-        w.id,
-        %{subject: account.subject, email: account.email},
-        "prior-refresh",
-        :calendar
-      )
+    response = callback(conn, w.id, account.id)
+    assert redirected_to(response, 303) == "/connections/calendar?calendar=connected"
+    current = Monolith.Mail.get_account!(account.id, actor: @owner)
+    assert current.calendar_enabled
 
     {:ok, state, _} =
       OAuth.begin(
@@ -541,10 +519,13 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
         current.generation
       )
 
+    Monolith.TestMail.response({:ok, %{tokens() | refresh_token: "gmail-only-refresh"}})
     response = OAuthJobs.get(conn, callback_url(state))
     assert redirected_to(response, 303) == "/workspaces/#{w.id}?gmail=connected"
     assert {:ok, saved} = Monolith.Mail.get_account(account.id, actor: @owner)
     refute saved.calendar_enabled
+    refute saved.write_enabled
+    assert {:ok, "gmail-only-refresh"} = Monolith.TestMailVault.get(saved.credential_slot)
   end
 
   test "delayed Calendar consent cannot survive Gmail reconnect", %{
@@ -561,16 +542,11 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
         account.generation
       )
 
-    {:ok, current} =
-      Access.accept(
-        w.id,
-        %{subject: account.subject, email: account.email},
-        "reconnected-refresh"
-      )
+    current = gmail_reconnect(conn, w, account)
 
     response = OAuthJobs.get(conn, callback_url(state))
     assert_failure(response, "account_binding", "wrong_account")
-    assert {:ok, "reconnected-refresh"} = Monolith.TestMailVault.get(account.id)
+    assert {:ok, "reconnected-refresh"} = Monolith.TestMailVault.get(current.credential_slot)
     assert Monolith.Mail.get_account!(account.id, actor: @owner).generation == current.generation
   end
 
@@ -597,7 +573,7 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
                args: %{"operation_id" => operation.operation_id}
              })
 
-    assert {:error, :not_found} = Monolith.TestMailVault.get(account.id)
+    assert {:error, :not_found} = Monolith.TestMailVault.get(account.credential_slot)
     assert Monolith.Mail.get_account!(account.id, actor: @owner).status == :disconnected
 
     response =
@@ -611,76 +587,192 @@ defmodule MonolithWeb.GoogleCalendarOAuthTest do
     refute Enum.any?(Monolith.TestMail.calls(), &match?({:authorization, _}, &1))
   end
 
-  test "authoritative accept lock prevents reconnect from interleaving with credential reuse", %{
-    conn: conn,
-    workspace: w,
-    account: account
-  } do
+  test "access-only consent refreshes the selected slot once and verifies both UserInfo subjects",
+       %{conn: conn, workspace: w, account: account} do
     Monolith.TestMail.response({:ok, Map.delete(tokens(), :refresh_token)})
-    owner = self()
-    Agent.update(Monolith.TestMail, &Map.put(&1, :calendar_race_owner, owner))
-    Application.put_env(:monolith, :gmail_vault, PausingVault)
-    task = Task.async(fn -> callback(conn, w.id, account.id) end)
-    assert_receive {:credential_read, worker}
+    session = get_session(conn, :owner_session_token)
+    {:ok, state, _} = OAuth.begin(w.id, session, account.id, :calendar, account.generation)
+    response = OAuthJobs.get(conn, callback_url(state))
+    assert redirected_to(response, 303) == "/connections/calendar?calendar=connected"
 
-    reconnect =
-      Task.async(fn ->
-        send(owner, :reconnect_started)
+    saved = Monolith.Mail.get_account!(account.id, actor: @owner)
+    assert saved.calendar_enabled
+    assert saved.credential_version == account.credential_version + 1
+    refute saved.credential_slot == account.credential_slot
+    assert {:ok, "rotated-refresh"} = Monolith.TestMailVault.get(saved.credential_slot)
+    assert {:error, :not_found} = Monolith.TestMailVault.get(account.credential_slot)
+    calls = Enum.reverse(Monolith.TestMail.calls())
 
-        Access.accept(
-          w.id,
-          %{subject: account.subject, email: account.email},
-          "race-refresh"
-        )
-      end)
+    assert calls == [
+             :exchange,
+             {:identity, "synthetic-access"},
+             {:refresh, "prior-refresh"},
+             {:identity, "proof-access"}
+           ]
 
-    assert_receive :reconnect_started
-    assert Task.yield(reconnect, 100) == nil
-    send(worker, :continue)
-    assert redirected_to(Task.await(task), 303) == "/connections/calendar?calendar=connected"
-    assert {:ok, current} = Task.await(reconnect)
-    assert {:ok, "race-refresh"} = Monolith.TestMailVault.get(account.id)
+    assert_failure(OAuthJobs.get(conn, callback_url(state)), "state", "invalid_state")
+    assert Enum.reverse(Monolith.TestMail.calls()) == calls
+  end
+
+  test "access-only consent proves the latest rotated source, not the slot from admission",
+       %{conn: conn, workspace: w, account: account} do
+    session = get_session(conn, :owner_session_token)
+    {:ok, state, _} = OAuth.begin(w.id, session, account.id, :calendar, account.generation)
+    assert {:ok, :accessible} = Monolith.Google.read(account, :grant_health, @owner)
+    rotated = Monolith.Mail.get_account!(account.id, actor: @owner)
+    assert rotated.generation == account.generation
+    assert rotated.credential_version == account.credential_version + 1
+    refute rotated.credential_slot == account.credential_slot
+    assert {:error, :not_found} = Monolith.TestMailVault.get(account.credential_slot)
+
+    Monolith.TestMail.response({:ok, Map.delete(tokens(), :refresh_token)})
+    no_rotation = Map.delete(proof_tokens(), :refresh_token)
+    Agent.update(Monolith.TestMail, &Map.put(&1, :proof_response, no_rotation))
+
+    response = OAuthJobs.get(conn, callback_url(state))
+    assert redirected_to(response, 303) == "/connections/calendar?calendar=connected"
+    saved = Monolith.Mail.get_account!(account.id, actor: @owner)
+    assert saved.calendar_enabled
+    assert saved.credential_slot == rotated.credential_slot
+    assert saved.credential_version == rotated.credential_version
+    assert {:ok, "rotated-refresh"} = Monolith.TestMailVault.get(saved.credential_slot)
+
+    assert Enum.reverse(Monolith.TestMail.calls()) == [
+             {:refresh, "prior-refresh"},
+             :exchange,
+             {:identity, "synthetic-access"},
+             {:refresh, "rotated-refresh"},
+             {:identity, "proof-access"}
+           ]
+  end
+
+  test "access-only consent cannot use exchange scopes in place of proof scopes",
+       %{conn: conn, workspace: w, account: account} do
+    Monolith.TestMail.response({:ok, Map.delete(tokens(), :refresh_token)})
+    no_scopes = Map.delete(proof_tokens(), :scopes)
+    Agent.update(Monolith.TestMail, &Map.put(&1, :proof_response, no_scopes))
+
+    assert_failure(callback(conn, w.id, account.id), "consent", "forbidden")
+    refute Monolith.Mail.get_account!(account.id, actor: @owner).calendar_enabled
+
+    assert [{:refresh, "prior-refresh"}] =
+             Enum.filter(Monolith.TestMail.calls(), &match?({:refresh, _}, &1))
+  end
+
+  test "matching email cannot substitute for the immutable subject on proof UserInfo",
+       %{conn: conn, workspace: w, account: account} do
+    Monolith.TestMail.response({:ok, Map.delete(tokens(), :refresh_token)})
+    other_subject = %{subject: "different-sub", email: account.email}
+    Agent.update(Monolith.TestMail, &Map.put(&1, :proof_identity, other_subject))
+    assert_failure(callback(conn, w.id, account.id), "account_binding", "wrong_account")
+    refute Monolith.Mail.get_account!(account.id, actor: @owner).calendar_enabled
+    assert {:identity, "proof-access"} in Monolith.TestMail.calls()
+  end
+
+  test "access-only consent cannot publish without a selected reusable credential",
+       %{conn: conn, workspace: w, account: account} do
+    Monolith.TestMail.response({:ok, Map.delete(tokens(), :refresh_token)})
+    :ok = Monolith.TestMailVault.delete(account.credential_slot)
+    assert_failure(callback(conn, w.id, account.id), "refresh_token", "reconnect")
+    refute Monolith.Mail.get_account!(account.id, actor: @owner).calendar_enabled
+    refute Enum.any?(Monolith.TestMail.calls(), &match?({:refresh, _}, &1))
+  end
+
+  test "disconnect joins a blocked refresh proof and leaves no selectable credential",
+       %{conn: conn, workspace: w, account: account} do
+    Monolith.TestMail.response({:ok, Map.delete(tokens(), :refresh_token)})
+    pause = {:pause, self(), proof_tokens()}
+    Agent.update(Monolith.TestMail, &Map.put(&1, :proof_response, pause))
+    session = get_session(conn, :owner_session_token)
+    {:ok, state, _} = OAuth.begin(w.id, session, account.id, :calendar, account.generation)
+    task = Task.async(fn -> OAuthJobs.get(conn, callback_url(state)) end)
+    assert_receive {:proof_waiting, issuer}, 2_000
+    monitor = Process.monitor(issuer)
+
+    assert {:ok, operation} = Monolith.Mail.disconnect(account.id, actor: @owner)
+    assert_receive {:DOWN, ^monitor, :process, ^issuer, _}
+    assert_failure(Task.await(task), "account_binding", "wrong_account")
+
+    assert :ok =
+             DisconnectWorker.perform(%Oban.Job{
+               args: %{"operation_id" => operation.operation_id}
+             })
+
+    assert {:error, :not_found} = Monolith.TestMailVault.get(account.credential_slot)
+    disconnected = Monolith.Mail.get_account!(account.id, actor: @owner)
+    assert disconnected.status == :disconnected
+    refute disconnected.calendar_enabled
+    refute {:identity, "proof-access"} in Monolith.TestMail.calls()
+    assert_failure(OAuthJobs.get(conn, callback_url(state)), "state", "invalid_state")
+  end
+
+  test "overlapping unbound attempts cannot replace a subject attached after admission",
+       %{conn: conn, workspace: w} do
+    identity = %{subject: "new-unbound-subject", email: "new-unbound@example.invalid"}
+    Agent.update(Monolith.TestMail, &Map.put(&1, :exchange_identity, identity))
+    session = get_session(conn, :owner_session_token)
+    {:ok, stale, _} = OAuth.begin(w.id, session)
+    {:ok, fresh, _} = OAuth.begin(w.id, session)
+
+    assert redirected_to(OAuthJobs.get(conn, callback_url(fresh)), 303) ==
+             "/workspaces/#{w.id}?gmail=connected"
+
+    {:ok, added} = Monolith.Mail.find_account(identity.subject, actor: @owner)
+    Monolith.TestMail.response({:ok, %{tokens() | refresh_token: "obsolete-refresh"}})
+    assert_failure(OAuthJobs.get(conn, callback_url(stale)), "account_binding", "wrong_account")
+    current = Monolith.Mail.get_account!(added.id, actor: @owner)
+    assert current.generation == added.generation
+    assert current.credential_slot == added.credential_slot
+    assert {:ok, "new-refresh"} = Monolith.TestMailVault.get(current.credential_slot)
+  end
+
+  test "unbound consent admitted before disconnect cannot replace fresh reconnect",
+       %{conn: conn, workspace: w, account: account} do
+    session = get_session(conn, :owner_session_token)
+    {:ok, stale, _} = OAuth.begin(w.id, session)
+    assert {:ok, operation} = Monolith.Mail.disconnect(account.id, actor: @owner)
+
+    assert :ok =
+             DisconnectWorker.perform(%Oban.Job{
+               args: %{"operation_id" => operation.operation_id}
+             })
+
+    disconnected = Monolith.Mail.get_account!(account.id, actor: @owner)
+    current = gmail_reconnect(conn, w, disconnected)
+    assert_failure(OAuthJobs.get(conn, callback_url(stale)), "account_binding", "wrong_account")
     assert Monolith.Mail.get_account!(account.id, actor: @owner).generation == current.generation
+    assert {:ok, "reconnected-refresh"} = Monolith.TestMailVault.get(current.credential_slot)
   end
 
-  test "missing refresh token reuses a same-generation rotation without rewriting the vault", %{
-    conn: conn,
-    workspace: w,
-    account: account
-  } do
-    Monolith.TestMail.response({:ok, Map.delete(tokens(), :refresh_token)})
-    owner = self()
-    Agent.update(Monolith.TestMail, &Map.put(&1, :identity_race_owner, owner))
-    Application.put_env(:monolith, :gmail_vault, PausingVault)
-    task = Task.async(fn -> callback(conn, w.id, account.id) end)
-    assert_receive {:identity_waiting, worker}
+  defp proof_tokens,
+    do: %{access_token: "proof-access", refresh_token: "rotated-refresh", scopes: @scopes}
 
-    assert {:ok, "rotated-access"} = Access.access_token(account)
-    assert Monolith.Mail.get_account!(account.id, actor: @owner).generation == account.generation
-    assert {:ok, "rotated-refresh"} = Monolith.TestMailVault.get(account.id)
-    send(worker, :continue)
-    assert redirected_to(Task.await(task), 303) == "/connections/calendar?calendar=connected"
-    assert {:ok, "rotated-refresh"} = Monolith.TestMailVault.get(account.id)
-
-    assert [{:vault_put, id}] =
-             Enum.filter(Monolith.TestMail.calls(), &match?({:vault_put, _}, &1))
-
-    assert id == account.id
-    assert Monolith.Mail.get_account!(account.id, actor: @owner).calendar_enabled
+  defp gmail_reconnect(conn, workspace, account) do
+    session = get_session(conn, :owner_session_token)
+    {:ok, state, _} = OAuth.begin(workspace.id, session, account.id, :gmail, account.generation)
+    Monolith.TestMail.response({:ok, %{tokens() | refresh_token: "reconnected-refresh"}})
+    response = OAuthJobs.get(conn, callback_url(state))
+    assert redirected_to(response, 303) == "/workspaces/#{workspace.id}?gmail=connected"
+    Monolith.Mail.get_account!(account.id, actor: @owner)
   end
 
-  test "missing refresh token fails reuse when the locked vault read finds no credential", %{
-    conn: conn,
-    workspace: w,
-    account: account
-  } do
-    Monolith.TestMail.response({:ok, Map.delete(tokens(), :refresh_token)})
-    Monolith.TestMailVault.delete(account.id)
-    Application.put_env(:monolith, :gmail_vault, PausingVault)
-    assert_failure(callback(conn, w.id, account.id), "connection", "reconnect")
-    assert {:error, :not_found} = Monolith.TestMailVault.get(account.id)
-    refute Enum.any?(Monolith.TestMail.calls(), &match?({:vault_put, _}, &1))
-    assert Monolith.Mail.get_account!(account.id, actor: @owner).generation == account.generation
+  defp assert_interrupted_grant(account) do
+    assert :ok = Monolith.Google.reconcile_grants()
+    saved = Monolith.Mail.get_account!(account.id, actor: @owner)
+    assert saved.status == :reconnect
+    refute saved.generation == account.generation
+    refute saved.calendar_enabled
+    refute saved.write_enabled
+  end
+
+  defp logout_during_exchange(conn, state) do
+    Monolith.TestMail.response({:pause, self(), tokens()})
+    task = Task.async(fn -> OAuthJobs.get(conn, callback_url(state)) end)
+    assert_receive {:exchange_waiting, issuer}, 2_000
+    monitor = Process.monitor(issuer)
+    Monolith.Owner.logout!(get_session(conn, :owner_session_token))
+    assert_receive {:DOWN, ^monitor, :process, ^issuer, _}
+    Task.await(task)
   end
 
   defp tokens,

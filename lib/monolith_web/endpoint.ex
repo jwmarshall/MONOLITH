@@ -31,6 +31,7 @@ defmodule MonolithWeb.Endpoint do
 
   plug MonolithWeb.Plugs.LocalHost
   plug Plug.Session, @session_options
+  plug MonolithWeb.Plugs.MailEditor
   plug MonolithWeb.WorkspaceReturn, :capture
   plug MonolithWeb.Plugs.OwnerSetup
   plug MonolithWeb.Plugs.GoogleSetupCredentials

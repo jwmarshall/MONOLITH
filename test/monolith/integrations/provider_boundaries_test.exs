@@ -163,7 +163,10 @@ defmodule Monolith.Integrations.ProviderBoundariesTest do
   test "client storage rejects encoded overflow without writing and classifies deletion recovery safely" do
     # Individually valid values can exceed the aggregate JSON storage budget.
     value = String.duplicate("x", 8192)
-    assert {:error, :invalid_configuration} = ClientCredentials.save(value, value)
+
+    assert {:error, :invalid_configuration} =
+             ClientCredentials.encode(value, value, Ash.UUID.generate())
+
     refute_received :client_vault_write
 
     for {result, expected} <- [
@@ -177,7 +180,8 @@ defmodule Monolith.Integrations.ProviderBoundariesTest do
     end
 
     Process.put(:client_vault_write, {:error, :not_found})
-    assert {:error, :invalid_configuration} = ClientCredentials.save("client", "secret")
+    assert {:ok, json} = ClientCredentials.encode("client", "secret", Ash.UUID.generate())
+    assert {:error, :invalid_configuration} = ClientCredentials.install(json)
   end
 
   test "Google transport rejects structurally corrupt requests before connection" do

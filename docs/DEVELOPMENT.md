@@ -237,7 +237,8 @@ mail reads, Calendar pages, GitHub `installation_snapshot/2`, Google authorizati
 render submit/track/delete; concrete HTTP/native adapters implement those contracts. Keep
 authorization, safe outcomes and workflow decisions in the application, not in adapters or
 LiveView callbacks. Do not add parallel Ecto contexts or generic workflow/task platforms.
-`Google.Access` owns shared Google credentials, serialization and grant/reset coordination;
+`Google.Access` owns shared grant exchange/publication; `Google.Credentials` owns client
+replacement and suspension. A caller never receives a reusable Google access token.
 Calendar owns its catalog/day/selection health. GitHub `Coordination` owns exclusion across
 `Credentials`, discovery/membership `Operations` and snapshot `Polling`; callers must not
 borrow private lock identities or persistence.
@@ -248,7 +249,8 @@ page flags are derived render projections, not independently mutable navigation 
 Meaningful URLs, reload/history/unlock returns and request-token fencing remain required.
 
 Application background work executes in protected Oban queues, each with concurrency one:
-`:gmail` reads/polls/disconnection, independent `:calendar` poll/sweep, `:github` snapshots,
+`:gmail` reads/polls/disconnection and short mailbox mutations; `:gmail_media` carries
+draft media writes separately. Other lanes are independent `:calendar` poll/sweep, `:github` snapshots,
 `:gemini` authorized generation/recovery, `:oauth` one-use exchanges and `:diagnostics` local
 keychain checks. Authorized Ash admission atomically commits intent/job where durable.
 Arguments carry only opaque IDs and safe generations/revisions. Observe safe application
@@ -257,6 +259,13 @@ sensitive inputs only in protected scoped resources, secrets only in the dedicat
 or approved expiring memory, and bodies only behind view-owned opaque render references.
 Paid/code/rotating-token submissions require durable claims; unknown outcomes never authorize
 replay. See GMAIL, CALENDAR and STAGE_DESIGNER for operation-specific retention/recovery.
+
+Gmail write admission commits a private receipt and an ID-only Oban job. `Mail.WriteWorker`
+and `Mail.MediaWorker` enter the same claimed Mail action; neither may inspect the buffer,
+mint tokens or call a provider. The attempt permits one effect, not one effect per delivery.
+An unknown final send stays unknown: recovery can observe but cannot resend it.
+Editor text, bytes, attachment handles and recipient details do not belong in SQLite,
+job arguments, telemetry, PubSub, exception text or a LiveView upload temp file.
 
 OAuth callback observation rereads the protected result holder before declaring a terminal
 or timed-out job unavailable: a settled result may arrive between the initial result read
@@ -269,16 +278,44 @@ Narrow runtime exceptions (not namespace-wide exemptions):
   confirmation preparation and startup reservation; no provider calls in those paths.
 - Vault/lease guard, owner pairing/throttle and bounded ephemeral OAuth/result/ownership
   holders are OTP lifetime/security coordination, not business schedulers.
-- `Integrations.Google.run_bounded/2`, `Integrations.Gemini.Interactions.execute_leased/4`
-  and `Security.Keychain.run/4` use linked bounded timeout/isolation helpers within their
-  operation/lease, sanitize failures and cancel before returning. Native setup/unlock/migration
-  must work before the protected Repo/Oban exists; that does not exempt background diagnostics.
+- `Integrations.Google.run_bounded/2` sets a deadline on the registered socket owner;
+  it does not move production Google work to an unregistered helper. Gemini's
+  `Interactions.execute_leased/4` and `Security.Keychain.run/4` retain bounded
+  isolation within their operation/lease. Stopped-server setup and migration do
+  not authorize unleased background diagnostics or direct credential replacement.
 - Vault/session expiry timers enforce security. HomeGitHub local-age/auth status,
   HomeConnectionDiagnostic and HomeMail operation timers only observe local state; they
   never initiate provider polling. Expired observation is not cancelled durable cleanup.
 - `Mail.ViewData` expiry timers carry opaque references only and erase idle private results
   after ten minutes. Eviction/view death cancels their timers; protected teardown clears the
   store on Lock. This bounded privacy lifetime is not a provider scheduler.
+- `Mail.ReaderReturn` keeps at most 256 private result locations in protected RAM.
+  A single-use reference lets write consent return to the same thread, search and page;
+  no search text enters OAuth state. Each entry expires after ten minutes, and Lock
+  clears the store. Resolving it requires the initiating session, account and origin.
+- `Security.ProtectedSupervisor.runtime_children/0` starts `Mail.DraftBuffer` and
+  `Google.DispatchGate` under the protected lifetime. This permits child specifications,
+  not buffer inspection or arbitrary gate calls. Session revocation and Vault Lock close
+  the relevant gate and retire protected inputs; neither can authorize an effect.
+- `Mail.WriteExecution` requests a typed observation/effect from `Google.mailbox/4`.
+  `Google.Dispatch` and its gate verify the claimed receipt and current binding;
+  only the dispatcher may request a token from `Google.Access.issue/2`. The wire
+  transport checks its registered turn before emission. A configured writer selected
+  by `Mail.DraftBuffer` may prepare or seal local inputs, never perform provider I/O.
+  The writer transport captures `DispatchGate.before_mutation/0` for emission.
+  The gate claims the mutation through `Mail.claim_dispatch/2`; its read check and
+  `Access.diagnostic_current?/2` may query `Mail.read_dispatch_current?/2`.
+- `Integrations.Google.credentials/0` fetches `:google_client_credentials` and calls
+  only `read/0`. Production binds that key to `Google.Credentials` in `config/config.exs`.
+  Its `read/0`, `status/0` and `active_epoch/0` projections cannot publish a marker or
+  settle an interrupted replacement. Only the protected sweep, through
+  `Google.reconcile_grants/0` and `Google.Access.reconcile_all/0`, invokes `Credentials.reconcile/0`.
+- Mail recovery may query `Oban.Job` by its bound ID to distinguish an orphan from
+  a queued job. It cannot read receipts through Repo. Grant publication aborts
+  its existing Ash transaction on a stale binding, without a Repo exception. The
+  stopped database export's legacy account-ID enumeration does not permit reading or changing grant fields.
+  Stopped legacy import may check the client-state table's type and inspect at most
+  two marker rows; neither exception authorizes general SQL or a marker update.
 - Composition permits exactly Application→Endpoint/Web.Telemetry and Bootstrap→Endpoint
   configuration. GitHub callback URLs are supplied in runtime configuration; adapters
   validate supplied loopback paths without calling Auth. `StageDesigner.Confirmation`
@@ -287,8 +324,10 @@ Narrow runtime exceptions (not namespace-wide exemptions):
 `bin/monolith check` runs `monolith.architecture.check`: parsed Elixir syntax resolves
 aliases/imports, local/transitive static calls, captures, delegates and static MFA/apply.
 It rejects core→web, adapter→orchestration, static UI→provider, unsupported cross-domain
-persistence/capabilities and borrowed lock ownership. Exact composition exceptions have
-fixtures. Runtime-selected providers, generated Ash/macro dispatch, message callbacks and
+persistence/capabilities, borrowed lock ownership and direct Gmail grant, receipt,
+buffer, gate or provider access. Grant-publishing interfaces, retired raw-token APIs,
+hard-coded private actors and literal private Repo/Ecto/SQL access have negative fixtures.
+Runtime-selected providers, generated Ash/macro dispatch, message callbacks and
 variable-carried resource/lock identities still require scoped source/runtime review;
 passing the checker is not complete architectural proof. Load the development skills and
 invoke reviewers as routed in [REVIEWERS.md](REVIEWERS.md), including its native activation
@@ -641,8 +680,8 @@ same workspace. Existing guides retain their legacy starter association when it 
 new installations, Home mounts, reloads, and directory refreshes never manufacture one.
 Later creation and rename use focused native-dialog modals with `AshPhoenix.Form`; names
 are trimmed, nonblank, and bounded to 64 characters server-side. There are deliberately
-no delete/archive actions or projects. Account connection and read-only mail are
-implemented separately in `Monolith.Mail`.
+no workspace delete/archive actions or projects. `Monolith.Mail` separately owns
+account connection, mail reads and the opt-in reply and filing operations.
 
 `StatusComponents.status_signal/1` and `assets/css/status.css` share canonical SVG
 activity/last-known-health states across Home, workspaces, mail, Calendar, Gemini,

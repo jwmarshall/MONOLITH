@@ -20,27 +20,21 @@ defmodule Monolith.Integrations.Google do
 
   Exchange/refresh return token maps (expiry is seconds); an omitted refresh token
   is absent, not nil. Preserve a vault token only after matching the same subject.
-  A returned scope list must include Gmail readonly and no unrelated scopes.
-  Calendar is explicit opt-in; returned `:scopes` supplies consent evidence.
+  Explicit returned scopes are retained as evidence. Google authority applies
+  the exact required set and never widens local rights from unsolicited scopes.
   Lists return at most 20 metadata summaries and an optional next-page token.
   Full threads are capped at 100 messages; MIME is capped at depth 10, 100 parts,
   256 KiB decoded text and 2 MiB encoded text per message. Attachment metadata is
   retained; bytes are fetched only by an explicit, bounded request.
   """
 
-  alias Monolith.Google.OAuthProvider
+  alias Monolith.Google.{DispatchGate, OAuthProvider, Scopes}
   alias Monolith.Integrations.Google.{Message, Transport}
   alias Monolith.Mail.Provider
-  alias Monolith.Security.Vault
 
   @behaviour Provider
   @behaviour OAuthProvider
 
-  @scope "openid email https://www.googleapis.com/auth/gmail.readonly"
-  @calendar_scopes [
-    "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
-    "https://www.googleapis.com/auth/calendar.events.readonly"
-  ]
   @callback_path "/oauth/google/callback"
   @max_body 10 * 1024 * 1024
   @max_attachment 5 * 1024 * 1024
@@ -70,7 +64,7 @@ defmodule Monolith.Integrations.Google do
            {:ok, %{client_id: client_id}} <- credentials(),
            %{state: state, verifier: verifier, redirect_uri: redirect} <- params,
            true <- valid_state?(state) and valid_verifier?(verifier),
-           {:ok, scope} <- authorization_scope(Map.get(params, :capability, :gmail)),
+           {:ok, scope} <- authorization_scope(params),
            :ok <- validate_redirect(redirect, config.redirect_uri) do
         query =
           URI.encode_query(%{
@@ -93,19 +87,16 @@ defmodule Monolith.Integrations.Google do
     end)
   end
 
-  defp authorization_scope(:gmail), do: {:ok, @scope}
-  defp authorization_scope(:calendar), do: {:ok, Enum.join([@scope | @calendar_scopes], " ")}
-  defp authorization_scope(_), do: {:error, :invalid_request}
+  defp authorization_scope(%{requested: %{write: w, calendar: c} = required})
+       when is_boolean(w) and is_boolean(c), do: {:ok, Enum.join(Scopes.list(required), " ")}
 
-  @doc false
-  def calendar_authorized?(%{scopes: scopes}) when is_list(scopes),
-    do:
-      Enum.all?(
-        ["https://www.googleapis.com/auth/gmail.readonly" | @calendar_scopes],
-        &(&1 in scopes)
-      )
+  defp authorization_scope(%{capability: capability}) when capability not in [:gmail, :calendar],
+    do: {:error, :invalid_request}
 
-  def calendar_authorized?(_), do: false
+  defp authorization_scope(params) do
+    {:ok,
+     Enum.join(Scopes.list(%{write: false, calendar: params[:capability] == :calendar}), " ")}
+  end
 
   @impl OAuthProvider
   @spec exchange_code(binary(), binary(), binary()) ::
@@ -438,6 +429,7 @@ defmodule Monolith.Integrations.Google do
       }
 
       with :ok <- Transport.validate(req),
+           :ok <- config.turn.(),
            {:ok, response} <- config.transport.request(req, config.transport_options) do
         parse_response(response, type)
       else
@@ -534,28 +526,16 @@ defmodule Monolith.Integrations.Google do
 
   defp scope_allowed?(nil), do: true
 
-  defp scope_allowed?(scope) when is_binary(scope) do
-    allowed =
-      String.split(@scope) ++
-        @calendar_scopes ++ ["https://www.googleapis.com/auth/userinfo.email"]
-
-    scopes = String.split(scope)
-
-    "https://www.googleapis.com/auth/gmail.readonly" in scopes and
-      Enum.all?(scopes, &(&1 in allowed))
-  end
+  defp scope_allowed?(scope) when is_binary(scope) and byte_size(scope) <= 8192,
+    do: String.valid?(scope) and not String.contains?(scope, ["\r", "\n", "\0"])
 
   defp scope_allowed?(_), do: false
 
   defp credentials do
-    adapter =
-      Application.get_env(
-        :monolith,
-        :google_client_credentials,
-        Monolith.Integrations.Google.ClientCredentials
-      )
-
-    adapter.read()
+    case Application.fetch_env(:monolith, :google_client_credentials) do
+      {:ok, adapter} -> adapter.read()
+      :error -> {:error, :invalid_configuration}
+    end
   end
 
   defp configuration do
@@ -643,21 +623,41 @@ defmodule Monolith.Integrations.Google do
 
   defp run_bounded(fun, config) do
     config = Map.put(config, :deadline, System.monotonic_time(:millisecond) + config.timeout_ms)
-    # Catch within the worker: Task crash reports must never inspect secrets.
-    task = Task.async(fn -> run_leased(fun, config) end)
 
-    case Task.yield(task, config.timeout_ms) do
-      {:ok, result} ->
-        result
-
-      nil ->
-        Task.shutdown(task, :brutal_kill)
-        {:error, :timeout}
+    if DispatchGate.owned?() do
+      # Mint, including each page of compound observations, runs synchronously
+      # in this leased socket owner. A deadline kills even a stuck connector.
+      with {:ok, timer} <- :timer.kill_after(config.timeout_ms, self()) do
+        try do
+          fun.(Map.put(config, :turn, &DispatchGate.check_turn/0))
+        after
+          :timer.cancel(timer)
+        end
+      end
+    else
+      unregistered(fun, config)
     end
   end
 
-  defp run_leased(fun, config),
-    do: safe(fn -> Vault.with_access(fn -> fun.(config) end) end)
+  if Mix.env() == :test do
+    alias Monolith.Security.Vault
+    alias Monolith.TestGoogleWire
+
+    defp unregistered(fun, %{transport: fake} = config) when fake != Transport do
+      if Vault.enabled?(),
+        do: {:error, :locked},
+        else: TestGoogleWire.bounded(fn -> fixture_request(fun, config) end, config.timeout_ms)
+    end
+
+    defp unregistered(_, _), do: {:error, :transport_error}
+
+    defp fixture_request(fun, config),
+      do: safe(fn -> fun.(Map.put(config, :turn, &fixture_turn/0)) end)
+
+    defp fixture_turn, do: :ok
+  else
+    defp unregistered(_, _), do: {:error, :locked}
+  end
 
   defp safe(fun) do
     fun.()

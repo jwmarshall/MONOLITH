@@ -1,9 +1,17 @@
 defmodule MonolithWeb.GoogleOAuthTest do
   use MonolithWeb.ConnCase
-  alias Monolith.Google.Access
-  alias Monolith.Mail.OAuth
+  alias Monolith.Mail.{OAuth, ReaderReturn}
+  alias Monolith.Owner
+  alias Monolith.Owner.Actions
+  alias Monolith.Security.Vault
+  alias Monolith.TestGoogleGrant
   alias Monolith.TestSupport.OAuthJobs
   @owner %{role: :local_owner}
+
+  defmodule LockedStagingVault do
+    def put(_slot, _token), do: {:error, :locked}
+    defdelegate delete(slot), to: Monolith.TestMailVault
+  end
 
   setup %{conn: conn} do
     {:ok, _} = Monolith.TestMail.start()
@@ -25,6 +33,237 @@ defmodule MonolithWeb.GoogleOAuthTest do
     conn = authenticate_owner(conn)
     workspace = Monolith.Workspaces.create_workspace!("OAuth fixture", actor: @owner)
     %{conn: conn, workspace: workspace}
+  end
+
+  defmodule WriteProvider do
+    alias Monolith.Google.Scopes
+    defdelegate authorization_url(params), to: Monolith.TestGoogle
+    defdelegate identity(token), to: Monolith.TestGoogle
+
+    def exchange_code("fake-code", _, _), do: {:ok, tokens()}
+    def refresh("new-refresh"), do: {:ok, tokens()}
+
+    defp tokens do
+      %{
+        access_token: "new-access",
+        refresh_token: "new-refresh",
+        expires_in: 3600,
+        scopes: Scopes.list(%{write: true, calendar: false})
+      }
+    end
+  end
+
+  describe "reader-bound write consent" do
+    setup %{conn: conn, workspace: w} do
+      Monolith.TestGoogleWire.env(:gmail_writes_enabled, true)
+      Monolith.TestGoogleWire.env(:gmail_provider, WriteProvider)
+
+      {:ok, account} =
+        TestGoogleGrant.accept(
+          w.id,
+          %{subject: "new-subject", email: "new@example.invalid"},
+          "original-refresh"
+        )
+
+      [membership] = Monolith.Mail.workspace_accounts!(w.id, actor: @owner)
+
+      binding = %{
+        session_digest: :crypto.hash(:sha256, get_session(conn, :owner_session_token)),
+        account_id: account.id,
+        generation: account.generation,
+        origin: :workspace,
+        workspace_id: w.id,
+        membership_id: membership.id,
+        thread_id: "fixture-thread"
+      }
+
+      %{binding: binding, membership: membership}
+    end
+
+    test "successful publication returns to the original Home thread", %{
+      conn: conn,
+      binding: workspace
+    } do
+      binding = %{workspace | origin: :home, workspace_id: nil, membership_id: nil}
+      stale = start_write(conn, binding)
+      declined_ref = conn |> decline(start_write(conn, binding)) |> landing_ref()
+      state = start_write(conn, binding, "subject:fixture & one", "fixture/page")
+
+      serialized = :erlang.term_to_binary(:sys.get_state(OAuth))
+      refute serialized =~ "subject:fixture"
+      refute serialized =~ "fixture/page"
+
+      response =
+        OAuthJobs.get(
+          conn,
+          "/oauth/google/callback?" <>
+            URI.encode_query(%{code: "fake-code", state: state, thread_id: "other"})
+        )
+
+      ref = landing_ref(response)
+
+      assert %{write_enabled: true, generation: next} =
+               Monolith.Mail.get_account!(binding.account_id, actor: @owner)
+
+      refute next == binding.generation
+
+      assert {:ok,
+              %{
+                origin: :home,
+                generation: ^next,
+                notice: :enabled,
+                thread_id: "fixture-thread",
+                query: "subject:fixture & one",
+                page_token: "fixture/page"
+              }} = redeem(conn, ref)
+
+      assert {:error, :stale} = redeem(conn, ref)
+      assert {:error, :stale} = redeem(conn, declined_ref)
+      assert redirected_to(decline(conn, stale), 303) == "/connections/gmail"
+    end
+
+    test "a later read-only reconnect invalidates an unvisited success landing", %{
+      conn: conn,
+      binding: binding
+    } do
+      state = start_write(conn, binding, "label:fixture", "fixture/page")
+
+      ref =
+        conn
+        |> OAuthJobs.get(
+          "/oauth/google/callback?" <> URI.encode_query(%{code: "fake-code", state: state})
+        )
+        |> landing_ref()
+
+      published = Monolith.Mail.get_account!(binding.account_id, actor: @owner)
+      assert published.write_enabled
+
+      assert {:ok, %{write_enabled: false, generation: replacement}} =
+               TestGoogleGrant.consent(binding.workspace_id, published, "replacement-refresh")
+
+      refute replacement == published.generation
+      assert {:error, :stale} = redeem(conn, ref)
+    end
+
+    test "decline retains the exact reader but not a replaced membership", %{
+      conn: conn,
+      binding: binding,
+      membership: membership
+    } do
+      state = start_write(conn, binding, "label:fixture", "fixture/next")
+
+      ref = decline(conn, state) |> landing_ref()
+      token = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+      Owner.issue_session!(Actions.digest(token), DateTime.add(DateTime.utc_now(), 300),
+        actor: %{role: :owner_auth_service}
+      )
+
+      other = Plug.Test.init_test_session(build_conn(), %{owner_session_token: token})
+      assert {:error, :stale} = redeem(other, ref)
+
+      assert {:ok,
+              %{
+                notice: :declined,
+                thread_id: "fixture-thread",
+                query: "label:fixture",
+                page_token: "fixture/next",
+                membership_id: mem,
+                generation: original
+              }} =
+               redeem(conn, ref)
+
+      assert mem == membership.id
+      assert original == binding.generation
+
+      unvisited =
+        conn |> decline(start_write(conn, binding, "private", "private/page")) |> landing_ref()
+
+      stale = start_write(conn, binding)
+      Monolith.Mail.detach_account!(membership, actor: @owner)
+
+      Monolith.Mail.attach_account!(
+        %{account_id: binding.account_id, workspace_id: binding.workspace_id},
+        actor: @owner
+      )
+
+      assert redirected_to(decline(conn, stale), 303) == "/connections/gmail"
+      assert {:error, :stale} = redeem(conn, unvisited)
+    end
+
+    test "rejects tampering, stale signatures and cross-context tokens before consent", %{
+      conn: conn,
+      binding: binding
+    } do
+      {:ok, other_ref} =
+        ReaderReturn.remember(%{binding | account_id: Ash.UUID.generate()}, "fixture", nil)
+
+      for token <- [
+            "bad-signature",
+            reader_signature(Map.put(binding, :result_ref, other_ref)),
+            String.duplicate("x", 2049),
+            reader_signature(binding, signed_at: System.system_time(:second) - 601),
+            reader_signature(%{binding | generation: Ash.UUID.generate()}),
+            reader_signature(%{binding | origin: :home}),
+            reader_signature(%{binding | session_digest: <<0::256>>}),
+            reader_signature(%{binding | thread_id: "../other"})
+          ] do
+        assert redirected_to(write_request(conn, binding, token)) == "/connections/gmail"
+      end
+    end
+  end
+
+  defp landing_ref(response) do
+    assert "/connections/gmail?reader_return=" <> ref = redirected_to(response, 303)
+    assert {:ok, ^ref} = Ecto.UUID.cast(ref)
+    ref
+  end
+
+  defp redeem(conn, ref) do
+    digest = Actions.digest(get_session(conn, :owner_session_token))
+
+    Vault.with_access(fn ->
+      ReaderReturn.redeem(ref, %{role: :local_owner, session_digest: digest})
+    end)
+  end
+
+  defp reader_signature(binding, opts \\ []),
+    do:
+      Phoenix.Token.encrypt(
+        MonolithWeb.Endpoint,
+        "gmail-reader-return-v1",
+        Map.put_new(binding, :result_ref, nil),
+        opts
+      )
+
+  defp decline(conn, state),
+    do:
+      OAuthJobs.get(
+        conn,
+        "/oauth/google/callback?" <> URI.encode_query(%{state: state, error: "access_denied"})
+      )
+
+  defp start_write(conn, binding, query \\ nil, page_token \\ nil) do
+    {:ok, ref} = ReaderReturn.remember(binding, query, page_token)
+    response = write_request(conn, binding, reader_signature(Map.put(binding, :result_ref, ref)))
+    assert response.status == 303
+    [location] = get_resp_header(response, "location")
+    location |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query() |> Map.fetch!("state")
+  end
+
+  defp write_request(conn, binding, signature) do
+    params = %{
+      expected_account_id: binding.account_id,
+      capability: "write",
+      generation: binding.generation,
+      origin: Atom.to_string(binding.origin),
+      workspace_id: binding.workspace_id,
+      membership_id: binding.membership_id,
+      reader_return: signature,
+      return_to: "https://untrusted.invalid/"
+    }
+
+    post(conn, "/oauth/google/start", Map.reject(params, fn {_, v} -> is_nil(v) end))
   end
 
   test "state is one-use, owner-session bound and expires", %{workspace: w} do
@@ -184,7 +423,7 @@ defmodule MonolithWeb.GoogleOAuthTest do
     workspace: w
   } do
     {:ok, original} =
-      Access.accept(
+      TestGoogleGrant.accept(
         w.id,
         %{subject: "original", email: "original@example.invalid"},
         "original-refresh"
@@ -207,11 +446,11 @@ defmodule MonolithWeb.GoogleOAuthTest do
 
     assert_failure(conn, "account_binding", "wrong_account")
     assert [%{subject: "original"}] = Monolith.Mail.list_accounts!(actor: @owner)
-    assert {:ok, "original-refresh"} = Monolith.TestMailVault.get(original.id)
+    assert {:ok, "original-refresh"} = Monolith.TestMailVault.get(original.credential_slot)
   end
 
   test "final storage failure exposes only a safe Keychain category", %{conn: conn, workspace: w} do
-    Application.put_env(:monolith, :gmail_vault, Monolith.TestMailReadDenied)
+    Application.put_env(:monolith, :gmail_vault, LockedStagingVault)
     {:ok, state, _} = OAuth.begin(w.id, get_session(conn, :owner_session_token))
 
     conn =

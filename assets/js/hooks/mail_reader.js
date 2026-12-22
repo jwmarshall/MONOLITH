@@ -7,6 +7,7 @@ export default {
     this.account = this.el.dataset.mailAccount || ""
     this.inboxPending = Boolean(this.account && !this.thread)
     this.returnPosition = null
+    this.disclosures = null
     this.readerPending = Boolean(this.thread)
     this.returnPending = false
     this.frame = null
@@ -29,6 +30,11 @@ export default {
     this.view = this.el.ownerDocument.defaultView
     this.view.addEventListener("popstate", this.beginNavigation, true)
     this.view.addEventListener("phx:page-loading-start", this.beginNavigation)
+    this.recheck = () => {
+      if (this.el.dataset.mailAccount && !this.el.ownerDocument.hidden) this.pushEvent("mail:refocus", {})
+    }
+    this.view.addEventListener("focus", this.recheck)
+    this.el.ownerDocument.addEventListener("visibilitychange", this.recheck, true)
     this.rememberPosition = event => {
       const row = event.target.closest("[data-mail-open-thread]")
       if (row || event.target.closest("#mail-back")) this.handoffCanceled = false
@@ -60,10 +66,35 @@ export default {
     this.frame = null
   },
 
+  beforeUpdate() {
+    if (!this.thread) return
+    const messages = this.el.querySelectorAll("[data-mail-message]")
+    if (messages.length) {
+      // Only IDs and native open/closed choices survive a transient removal.
+      this.disclosures = new Map(Array.from(messages, message => [
+        message.dataset.mailMessage,
+        [message.open, message.querySelector(".mail-message-details")?.open === true],
+      ]))
+    }
+  },
+
   updated() { this.updateReader() },
+  reconnected() { this.recheck() },
 
   updateReader() {
     const {mailContext: context, mailThread: thread, mailLoaded: loaded, mailAccount: account = ""} = this.el.dataset
+    if (context !== this.context || thread !== this.thread || account !== this.account) this.disclosures = null
+    if (this.disclosures && loaded === "true") {
+      for (const message of this.el.querySelectorAll("[data-mail-message]")) {
+        const choice = this.disclosures.get(message.dataset.mailMessage)
+        if (choice) {
+          message.open = choice[0]
+          const headers = message.querySelector(".mail-message-details")
+          if (headers) headers.open = choice[1]
+        }
+      }
+      this.disclosures = null
+    }
     if (context !== this.context) {
       this.cancelFrame()
       this.context = context
@@ -145,6 +176,9 @@ export default {
     this.el.ownerDocument.removeEventListener("focusin", this.onFocus, true)
     this.view.removeEventListener("popstate", this.beginNavigation, true)
     this.view.removeEventListener("phx:page-loading-start", this.beginNavigation)
+    this.view.removeEventListener("focus", this.recheck)
+    this.el.ownerDocument.removeEventListener("visibilitychange", this.recheck, true)
     this.returnPosition = null
+    this.disclosures = null
   },
 }

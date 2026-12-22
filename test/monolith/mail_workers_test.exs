@@ -3,9 +3,10 @@ defmodule Monolith.MailWorkersTest do
   use Oban.Testing, repo: Monolith.Repo, engine: Oban.Engines.Lite
 
   alias Ecto.Adapters.SQL.Sandbox
-  alias Monolith.Google.Access
+  alias Monolith.Google.Dispatch
   alias Monolith.Mail
   alias Monolith.Mail.{CacheEntry, PollWorker, SweepWorker}
+  alias Monolith.TestGoogleGrant
 
   @owner %{role: :local_owner}
 
@@ -46,11 +47,18 @@ defmodule Monolith.MailWorkersTest do
 
     assert :ok = SweepWorker.perform(%Oban.Job{args: %{}})
     assert [%Oban.Job{args: args}] = all_enqueued(worker: PollWorker)
-    assert args == %{"account_id" => overdue.id, "generation" => overdue.generation}
+
+    assert args == %{
+             "account_id" => overdue.id,
+             "generation" => overdue.generation,
+             "mailbox_revision" => overdue.mailbox_revision
+           }
+
     assert Monolith.TestMail.calls() == []
   end
 
   test "poll worker publishes and caches only its account; stale generation does no work", %{
+    workspace: workspace,
     a: a,
     b: b
   } do
@@ -69,16 +77,16 @@ defmodule Monolith.MailWorkersTest do
     assert Mail.get_account!(a.id, actor: @owner).last_success_at
     assert Mail.get_account!(b.id, actor: @owner).last_success_at == nil
 
-    current =
-      Mail.save_connection!(
-        %{id: a.id, subject: a.subject, email: a.email, generation: Ash.UUID.generate()},
-        actor: @owner
-      )
+    assert {:ok, replacement} =
+             TestGoogleGrant.consent(workspace.id, a, "synthetic-worker-replacement")
+
+    refute replacement.generation == a.generation
+    assert_receive {:account_a, {:mail_changed, ^id}}
 
     calls = Monolith.TestMail.calls()
     assert :ok = PollWorker.perform(job(a))
     assert Monolith.TestMail.calls() == calls
-    assert Mail.get_account!(a.id, actor: @owner).generation == current.generation
+    assert Mail.get_account!(a.id, actor: @owner).generation == replacement.generation
     refute_receive {:account_a, _}
     refute_receive {:account_b, _}
   end
@@ -176,7 +184,10 @@ defmodule Monolith.MailWorkersTest do
   test "token admission refusal is distinct from a new provider rate limit", %{a: a} do
     deadline = DateTime.add(DateTime.utc_now(), 300)
     limited = set_status(a, %{last_error: :rate_limited, next_poll_at: deadline})
-    assert {:error, :cooldown} = Access.access_token(limited)
+
+    assert {:error, :cooldown} =
+             Dispatch.read(limited, :grant_health, %{role: :mail_service, account_id: a.id})
+
     assert Monolith.TestMail.calls() == []
     assert Mail.get_account!(a.id, actor: @owner).next_poll_at == deadline
   end
@@ -240,6 +251,78 @@ defmodule Monolith.MailWorkersTest do
     assert current.next_poll_at == limited.next_poll_at
   end
 
+  test "sweep recovers a mailbox refresh when immediate enqueue fails", %{a: a, b: b} do
+    assert :ok = PollWorker.perform(job(a))
+    assert Mail.get_account!(a.id, actor: @owner).last_success_at
+    set_status(b, %{next_poll_at: DateTime.add(DateTime.utc_now(), 600)})
+    Repo.delete_all(Oban.Job)
+
+    assert {:ok, :ok} =
+             Ash.transact(Mail.Account, fn ->
+               Mail.MailboxRevision.invalidate(a.id, a.generation)
+             end)
+
+    Repo.query!("""
+    CREATE TEMP TRIGGER reject_mail_poll BEFORE INSERT ON oban_jobs
+    WHEN NEW.worker LIKE '%PollWorker' BEGIN SELECT RAISE(ABORT, 'poll queue unavailable'); END
+    """)
+
+    try do
+      Mail.MailboxRevision.reconcile(a.id, a.generation)
+      assert [] == all_enqueued(worker: PollWorker)
+      current = Mail.get_account!(a.id, actor: @owner)
+      assert current.mailbox_revision == a.mailbox_revision + 1
+      assert is_nil(current.last_success_at)
+      assert DateTime.compare(current.next_poll_at, DateTime.utc_now()) != :gt
+    after
+      Repo.query!("DROP TRIGGER reject_mail_poll")
+    end
+
+    assert :ok = SweepWorker.perform(%Oban.Job{args: %{}})
+    assert [%{args: args}] = all_enqueued(worker: PollWorker)
+    assert args["account_id"] == a.id
+    assert args["mailbox_revision"] == a.mailbox_revision + 1
+  end
+
+  test "a mailbox change fences a late thread and preserves the other account", %{
+    workspace: workspace,
+    a: a,
+    b: b
+  } do
+    assert :ok = PollWorker.perform(job(a))
+    assert :ok = PollWorker.perform(job(b))
+    untouched = entries(b)
+    Monolith.TestMail.response({:wait_thread, self()})
+
+    task =
+      Task.async(fn ->
+        receive do
+          :start -> Mail.thread(workspace.id, a.id, "old-response", actor: @owner)
+        end
+      end)
+
+    Sandbox.allow(Repo, self(), task.pid)
+    send(task.pid, :start)
+    assert_receive {:thread_waiting, provider}, 2000
+
+    assert {:ok, :ok} =
+             Ash.transact(Mail.Account, fn ->
+               Mail.MailboxRevision.invalidate(a.id, a.generation)
+             end)
+
+    send(provider, :continue)
+    assert {:ok, %{data: nil}} = Task.await(task)
+    current = Mail.get_account!(a.id, actor: @owner)
+    assert current.mailbox_revision == a.mailbox_revision + 1
+    assert current.last_success_at == nil
+    assert current.inbox_unread_count == nil
+    assert entries(a) == []
+    assert entries(b) == untouched
+    calls = Monolith.TestMail.calls()
+    assert :ok = PollWorker.perform(job(a))
+    assert Monolith.TestMail.calls() == calls
+  end
+
   defp observe(topic, tag) do
     parent = self()
 
@@ -264,7 +347,7 @@ defmodule Monolith.MailWorkersTest do
 
   defp connect(workspace, subject) do
     {:ok, account} =
-      Access.accept(
+      TestGoogleGrant.accept(
         workspace.id,
         %{subject: subject, email: "#{subject}@example.invalid"},
         "token-#{subject}"

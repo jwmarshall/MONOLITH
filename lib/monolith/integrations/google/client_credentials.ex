@@ -7,32 +7,11 @@ defmodule Monolith.Integrations.Google.ClientCredentials do
   @service "MONOLITH Google OAuth"
   @max_json 16 * 1024
 
-  @type status :: :stored | :not_connected | :locked | :invalid | :unavailable
-
-  @spec status() :: status()
-  def status do
-    case read_stored() do
-      {:ok, _credentials} -> :stored
-      {:error, :not_found} -> :not_connected
-      {:error, :invalid_configuration} -> :invalid
-      {:error, :locked} -> :locked
-      _ -> :unavailable
-    end
-  end
-
-  # Provider callers historically treat a missing item as invalid configuration.
-  def read do
-    case read_stored() do
-      {:error, :not_found} -> {:error, :invalid_configuration}
-      result -> result
-    end
-  end
-
-  defp read_stored do
+  @doc "Native slot only. The Google issuer decides whether this encoding may be selected."
+  def load do
     access(fn ->
       case keychain().get(@account, @service) do
-        {:ok, json} when is_binary(json) and byte_size(json) <= @max_json -> decode(json)
-        {:ok, _} -> {:error, :invalid_configuration}
+        {:ok, json} -> decode(json)
         {:error, :not_found} -> {:error, :not_found}
         {:error, reason} -> safe_error(reason)
         _ -> {:error, :unavailable}
@@ -40,16 +19,31 @@ defmodule Monolith.Integrations.Google.ClientCredentials do
     end)
   end
 
-  def save(client_id, client_secret) do
-    with :ok <- validate(client_id, client_secret) do
-      %{client_id: client_id, client_secret: client_secret}
-      |> Jason.encode!()
-      |> save_json()
+  def encode(client_id, client_secret, epoch) do
+    if is_binary(epoch) and Ecto.UUID.cast(epoch) == {:ok, epoch},
+      do: encode_pair(client_id, client_secret, %{epoch: epoch}),
+      else: {:error, :invalid_configuration}
+  end
+
+  @doc "Encode a legacy item for the explicit, stopped vault migration only."
+  def encode_legacy(client_id, client_secret), do: encode_pair(client_id, client_secret, %{})
+
+  defp encode_pair(id, secret, version) do
+    with :ok <- validate(id, secret),
+         json <- Jason.encode!(Map.merge(version, %{client_id: id, client_secret: secret})),
+         true <- byte_size(json) <= @max_json do
+      {:ok, json}
+    else
+      _ -> {:error, :invalid_configuration}
     end
   end
 
-  defp save_json(json) when byte_size(json) <= @max_json, do: access(fn -> store(json) end)
-  defp save_json(_), do: {:error, :invalid_configuration}
+  def install(json) do
+    case decode(json) do
+      {:ok, %{epoch: epoch}} when is_binary(epoch) -> access(fn -> store(json) end)
+      _ -> {:error, :invalid_configuration}
+    end
+  end
 
   defp store(json) do
     case keychain().put(@account, json, @service) do
@@ -70,20 +64,33 @@ defmodule Monolith.Integrations.Google.ClientCredentials do
     end)
   end
 
-  def validate(client_id, client_secret) do
+  defp validate(client_id, client_secret) do
     if valid?(client_id) and valid?(client_secret),
       do: :ok,
       else: {:error, :invalid_configuration}
   end
 
-  defp decode(json) do
-    with {:ok, %{"client_id" => id, "client_secret" => secret}} <- Jason.decode(json),
-         :ok <- validate(id, secret) do
-      {:ok, %{client_id: id, client_secret: secret}}
+  defp decode(json) when is_binary(json) and byte_size(json) <= @max_json do
+    with {:ok, %{"client_id" => id, "client_secret" => secret} = data} <- Jason.decode(json),
+         :ok <- validate(id, secret),
+         {:ok, epoch} <- stored_epoch(data) do
+      {:ok, %{client_id: id, client_secret: secret, epoch: epoch}}
     else
       _ -> {:error, :invalid_configuration}
     end
   end
+
+  defp decode(_), do: {:error, :invalid_configuration}
+
+  defp stored_epoch(%{"epoch" => epoch} = data) when is_binary(epoch) and map_size(data) == 3 do
+    case Ecto.UUID.cast(epoch) do
+      {:ok, ^epoch} -> {:ok, epoch}
+      _ -> :error
+    end
+  end
+
+  defp stored_epoch(data) when map_size(data) == 2, do: {:ok, :legacy}
+  defp stored_epoch(_), do: :error
 
   defp valid?(value) when is_binary(value) and byte_size(value) in 1..8192,
     do: String.valid?(value) and not Regex.match?(~r/[\s\x00]/u, value)
